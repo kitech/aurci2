@@ -128,16 +128,18 @@ jobs:
           zig-nollvm-git
           codebuff-bin
           lib32-apulse
-          horcrux
+          # horcrux
+          # vte-legacy
           horcrux-git
           ombracrux-bin
           vlang-bin
           vlang-git
           vox-git
           appimageupdate-git
-          vte-legacy
+          fanyi-git
+          netsurf-git
           zenoh-c
-          heidisql-gtk2
+          # heidisql-gtk2
           heidisql-gtk2-bin
           nectarlink-bin
           psi-plus-nobr
