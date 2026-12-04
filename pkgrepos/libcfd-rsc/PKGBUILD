@@ -1,6 +1,7 @@
-# Cloudflare Tunnel client library (libcfd) — Rust core, packaged for the -rsc series.
-# Step A: 产出 libcfd-rsc.so（cdylib）与 libcfd-rsn.so（dylib），并安装 5 个 examples。
-# 上游没有 C ABI；cdylib 本阶段暂无导出 C 符号，完整 C API 封装见 Step B。
+# Cloudflare Tunnel client library (libcfd) - Rust core plus C ABI wrapper.
+# libcfd-rsc.so: C ABI (wrapper cdylib).
+# libcfd-rsn.so: Rust ABI (upstream dylib).
+# 5 upstream examples are installed as /usr/bin/libcfd-*.
 
 pkgname=libcfd-rsc
 pkgver=0.3.1
@@ -20,37 +21,46 @@ _examples=(quick_tunnel h2_tunnel named_tunnel origin_ws_tcp axum_tunnel)
 build() {
   cd "$srcdir/libcfd"
   export CARGO_HOME="$srcdir/cargo-home"
-  export CARGO_TARGET_DIR="$srcdir/target"
   # dylib 需要保留符号表与 .rustc 元数据
   export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 
   local manifest=crates/libcfd/Cargo.toml
-  cp -f "$manifest" "$manifest.orig"
+  # 只备份一次：makepkg -e 复用 $srcdir 时，避免把已追加的 [lib] 当成原始内容。
+  [[ -f "$manifest.orig" ]] || cp -f "$manifest" "$manifest.orig"
 
-  # 上游 manifest 没有 [lib] 段：每遍从备份恢复，再追加所需 crate-type。
-  # 1) cdylib：C ABI
-  cp -f "$manifest.orig" "$manifest"
-  printf '\n[lib]\ncrate-type = ["cdylib"]\n' >> "$manifest"
-  cargo build --release -p libcfd --features axum-origin
-  cp -f "$CARGO_TARGET_DIR/release/liblibcfd.so" "$srcdir/libcfd-rsc.so"
+  # 1) wrapper cdylib：C ABI
+  # wrapper 以路径依赖引用 $srcdir/libcfd/crates/libcfd，使用独立 target 目录，
+  # 避免与上游 dylib/examples 的 crate-type fingerprint 互相干扰。
+  rm -rf "$srcdir/libcfd-capi"
+  cp -a "$startdir/crate" "$srcdir/libcfd-capi"
+  CARGO_TARGET_DIR="$srcdir/target-capi" \
+    cargo build --release --manifest-path "$srcdir/libcfd-capi/Cargo.toml"
+  cp -f "$srcdir/target-capi/release/libcfd_rsc.so" "$srcdir/libcfd-rsc.so"
   patchelf --set-soname libcfd-rsc.so "$srcdir/libcfd-rsc.so"
 
   # 2) dylib：Rust ABI
   cp -f "$manifest.orig" "$manifest"
   printf '\n[lib]\ncrate-type = ["dylib"]\n' >> "$manifest"
-  cargo build --release -p libcfd --features axum-origin
-  cp -f "$CARGO_TARGET_DIR/release/liblibcfd.so" "$srcdir/libcfd-rsn.so"
+  CARGO_TARGET_DIR="$srcdir/target" \
+    cargo build --release -p libcfd --features axum-origin
+  cp -f "$srcdir/target/release/liblibcfd.so" "$srcdir/libcfd-rsn.so"
   patchelf --set-soname libcfd-rsn.so "$srcdir/libcfd-rsn.so"
 
-  # 3) examples：默认 rlib 才能被 examples 链接（cdylib 不产生 rlib，cargo#6659）
+  # 3) examples：恢复默认 rlib，才能被 examples 链接（cdylib 不产生 rlib，cargo#6659）
   cp -f "$manifest.orig" "$manifest"
-  cargo build --release -p libcfd --examples --features axum-origin
+  CARGO_TARGET_DIR="$srcdir/target" \
+    cargo build --release -p libcfd --examples --features axum-origin
 }
 
 package() {
   install -Dm0755 "$srcdir/libcfd-rsc.so" "$pkgdir/usr/lib/libcfd-rsc.so"
   strip --strip-unneeded "$pkgdir/usr/lib/libcfd-rsc.so"
   install -Dm0755 "$srcdir/libcfd-rsn.so" "$pkgdir/usr/lib/libcfd-rsn.so"
+
+  install -Dm0644 "$startdir/crate/libcfd-rsc.h" \
+    "$pkgdir/usr/include/libcfd-rsc.h"
+  install -Dm0644 "$startdir/crate/libcfd-rsc.pc" \
+    "$pkgdir/usr/lib/pkgconfig/libcfd-rsc.pc"
 
   local ex
   for ex in "${_examples[@]}"; do

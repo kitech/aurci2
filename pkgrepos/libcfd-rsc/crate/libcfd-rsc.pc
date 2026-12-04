@@ -1,0 +1,12 @@
+prefix=/usr
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: libcfd-rsc
+Description: C API for the libcfd Cloudflare Tunnel client library
+URL: https://github.com/apersomany/libcfd
+Version: 0.3.1
+Libs: -lcfd-rsc
+Libs.private: -ldl -lpthread -lm
+Cflags: -I${includedir}

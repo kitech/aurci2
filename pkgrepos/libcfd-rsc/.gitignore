@@ -1,6 +1,9 @@
-src/
-pkg/
-target/
-cargo-home/
-*.tar.*
-*.sig
+/src/
+/pkg/
+/target/
+/target-capi/
+/cargo-home/
+/crate/target/
+/crate/Cargo.lock
+/*.tar.*
+/*.sig

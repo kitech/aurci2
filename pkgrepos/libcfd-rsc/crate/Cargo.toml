@@ -1,0 +1,17 @@
+[package]
+name = "cfd-rsc"
+version = "0.3.1"
+edition = "2021"
+description = "C ABI for the libcfd Cloudflare Tunnel client library"
+license = "Apache-2.0"
+
+[lib]
+name = "cfd_rsc"
+crate-type = ["cdylib"]
+
+[dependencies]
+libcfd = { path = "../libcfd/crates/libcfd", features = ["axum-origin"] }
+futures-util = { version = "0.3", features = ["io"] }
+http = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
