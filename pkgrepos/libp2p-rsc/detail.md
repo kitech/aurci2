@@ -1,9 +1,9 @@
 # libp2p-rsc 需求与设计记录
 
 基于 crate [`libp2p` 0.58.0](https://github.com/libp2p/rust-libp2p)（MIT，MSRV 1.88，
-edition 2024）自写 C API 绑定，产出 `libp2p-rsc.so`（cdylib）与 `libp2p-rsc.a`
-（staticlib）。上游 API（builder 链、各 Behaviour 构造、Swarm 方法、SwarmEvent
-变体、DialOpts::connection_id）均已对照 0.58 源码逐条核实。
+edition 2024）自写 C API 绑定，产出 `libp2p-rsc.so`（cdylib，C ABI）与
+`libp2p-rsn.so`（dylib，Rust ABI）。上游 API（builder 链、各 Behaviour 构造、
+Swarm 方法、SwarmEvent 变体、DialOpts::connection_id）均已对照 0.58 源码逐条核实。
 
 ## 1. 与 reqwest-dav-ffi 的差异
 
@@ -20,8 +20,8 @@ edition 2024）自写 C API 绑定，产出 `libp2p-rsc.so`（cdylib）与 `libp
 ## 2. 命名约定
 
 - 包名：`libp2p-rsc`
-- 库文件：`libp2p-rsc.so` / `libp2p-rsc.a`（链接 `-lp2p-rsc`；Cargo 内部名
-  `p2p_rsc`，安装时重命名）
+- 库文件：`libp2p-rsc.so`（cdylib，C 链接 `-lp2p-rsc`）/ `libp2p-rsn.so`
+  （dylib，Rust 侧使用；Cargo 内部名 `p2p_rsc`，安装时重命名）
 - 头文件：`libp2p-rsc.h`（用户指定），guard `LIBP2P_RSC_H`，保留 `l2p_`/`L2P_`
 - pkg-config：`libp2p-rsc.pc`（`Libs: -lp2p-rsc`）
 - 符号前缀：`l2p_`
@@ -299,18 +299,18 @@ upnp::tokio::Behaviour::default()                                 // tokio 专�
 ## 10. 打包
 
 - `depends=('glibc' 'gcc-libs')`（tcp/quic 栈无 openssl；websocket 才需要）。
-- `makedepends=('rust' 'cargo')`；rust ≥1.88（edition 2024）。
+- `makedepends=('rust' 'cargo' 'patchelf')`；rust ≥1.88（edition 2024）。
 - license=('MIT')（libp2p 0.58 meta crate 仅 MIT）。
 - features：`tcp dns quic yamux noise ed25519 ping identify gossipsub cbor
   request-response kad mdns relay dcutr autonat upnp tokio macros`。
-- 安装：`/usr/lib/libp2p-rsc.so`、`/usr/lib/libp2p-rsc.a`、
+- 安装：`/usr/lib/libp2p-rsc.so`、`/usr/lib/libp2p-rsn.so`、
   `/usr/include/libp2p-rsc.h`、`/usr/lib/pkgconfig/libp2p-rsc.pc`。
-- 不加版本化 SONAME（第一版裸 .so）。暂不加 CI 列表，编译通过后加。
+- 不加版本化 SONAME（第一版裸 .so，构建后用 `patchelf --set-soname` 对齐安装名）。暂不加 CI 列表，编译通过后加。
 
 ## 11. 验收标准
 
 1. `bash -n` + `makepkg --printsrcinfo` 通过。
-2. 编译产出 `libp2p-rsc.so/.a`；`nm -D | grep l2p_` ≈42 符号。
+2. 编译产出 `libp2p-rsc.so` 与 `libp2p-rsn.so`；`nm -D | grep l2p_` ≈42 符号。
 3. C 冒烟测试：双节点 dial → connection_established → identify/ping →
    gossipsub 互通 → kad put/get record。
 4. readelf 无 openssl 依赖。

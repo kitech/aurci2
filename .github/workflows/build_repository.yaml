@@ -128,6 +128,7 @@ jobs:
           zig-nollvm-git
           codebuff-bin
           lib32-apulse
+          authelia-bin
           # horcrux
           # vte-legacy
           horcrux-git

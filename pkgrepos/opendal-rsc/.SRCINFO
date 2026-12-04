@@ -1,7 +1,7 @@
 pkgbase = opendal-rsc
 	pkgdesc = C binding for Apache OpenDAL: one API for S3, GCS, fs and 50+ storage services
 	pkgver = 0.59.5
-	pkgrel = 2
+	pkgrel = 3
 	url = https://github.com/apache/opendal
 	arch = x86_64
 	license = Apache-2.0
@@ -9,8 +9,10 @@ pkgbase = opendal-rsc
 	makedepends = cargo
 	makedepends = git
 	makedepends = gcc
+	makedepends = patchelf
 	depends = glibc
 	depends = gcc-libs
+	options = !strip
 	source = opendal::git+https://github.com/apache/opendal.git#tag=v0.59.5
 	sha256sums = SKIP
 

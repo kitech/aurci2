@@ -8,7 +8,7 @@ rust-version = "1.88"
 
 [lib]
 name = "p2p_rsc"
-crate-type = ["cdylib", "staticlib"]
+crate-type = ["cdylib"]
 path = "lib.rs"
 
 [dependencies]

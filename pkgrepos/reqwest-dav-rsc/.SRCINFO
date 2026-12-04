@@ -1,15 +1,17 @@
 pkgbase = reqwest-dav-rsc
 	pkgdesc = Synchronous C API for the Rust reqwest_dav WebDAV client (librwdav)
 	pkgver = 0.1.0
-	pkgrel = 3
+	pkgrel = 4
 	url = https://github.com/niuhuan/reqwest_dav
 	arch = x86_64
 	license = MIT
 	license = Apache-2.0
 	makedepends = rust
 	makedepends = cargo
+	makedepends = patchelf
 	depends = glibc
 	depends = gcc-libs
 	depends = openssl
+	options = !strip
 
 pkgname = reqwest-dav-rsc

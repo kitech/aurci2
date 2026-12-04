@@ -1,8 +1,8 @@
 # reqwest-dav-rsc 需求与设计记录
 
 基于 crate [`reqwest_dav`](https://github.com/niuhuan/reqwest_dav)（MIT OR Apache-2.0，
-crates.io 下载量 1.3M+，活跃维护）自写 C API 绑定，产出 `librwdav.so`（cdylib）与
-`librwdav.a`（staticlib）。
+crates.io 下载量 1.3M+，活跃维护）自写 C API 绑定，产出 `librwdav.so`（cdylib，
+C ABI）与 `librwdav-rsn.so`（dylib，Rust ABI）。
 
 ## 1. 背景与选型
 
@@ -17,7 +17,7 @@ crates.io 下载量 1.3M+，活跃维护）自写 C API 绑定，产出 `librwda
 ## 2. 命名约定
 
 - 包名：`reqwest-dav-rsc`（包层面保留完整出处，便于检索）。
-- 库文件名：`librwdav.so` / `librwdav.a`（`-lrwdav`）。
+- 库文件名：`librwdav.so`（cdylib，`-lrwdav`）/ `librwdav-rsn.so`（dylib，Rust 侧）。
 - 头文件：`rwdav.h`，include guard `RWDAV_FFI_H`。
 - pkg-config：`rwdav.pc`（`Libs: -lrwdav`，`Cflags: -I${includedir}`）。
 - 符号前缀：**`rwdav_`**，宏前缀 `RWDAV_`；头文件注释中声明保留这两个命名空间。
@@ -181,17 +181,17 @@ fn guard(fname: &str, f: impl FnOnce() -> RwdavResult) -> RwdavResult {
 - `PKGBUILD`：源码内嵌在 `crate/`（避免与 makepkg 的 $srcdir 冲突），`source=()`。
 - `depends=('glibc' 'gcc-libs' 'openssl')`——`reqwest_dav` 默认 feature 启用
   `reqwest/default` → native-tls → OpenSSL。
-- `makedepends=('rust' 'cargo')`。
-- 安装：`/usr/lib/librwdav.so`、`/usr/lib/librwdav.a`、`/usr/include/rwdav.h`、
+- `makedepends=('rust' 'cargo' 'patchelf')`。
+- 安装：`/usr/lib/librwdav.so`、`/usr/lib/librwdav-rsn.so`、`/usr/include/rwdav.h`、
   `/usr/lib/pkgconfig/rwdav.pc`。
-- 不生成版本化 SONAME（第一版为裸 `librwdav.so`）；需要时再加
-  `-Wl,-soname,librwdav.so.0` 与符号链接。
+- 不生成版本化 SONAME（第一版为裸 `librwdav.so`，构建后用 `patchelf --set-soname`
+  对齐安装名）；需要时再加 `-Wl,-soname,librwdav.so.0` 与符号链接。
 - 暂不加入 CI 包列表，确认可编译后再加。
 
 ## 9. 验收标准
 
 1. `bash -n PKGBUILD` 通过，`makepkg --printsrcinfo` 能生成 `.SRCINFO`。
-2. `cargo build --release` 产出 `lib rwdav.so` 与 `librwdav.a`。
+2. `cargo build --release` 产出 `librwdav.so` 与 `librwdav-rsn.so`。
 3. `readelf -d librwdav.so` 显示 OpenSSL / glibc 依赖正确。
 4. C 程序以 `-lrwdav` 链接，完成 new → list → read/write → free 全流程。
 5. `nm -D --defined-only librwdav.so | grep rwdav_` 显示全部 12 个导出符号。

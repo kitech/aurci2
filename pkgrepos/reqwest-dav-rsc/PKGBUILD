@@ -2,13 +2,14 @@
 
 pkgname=reqwest-dav-rsc
 pkgver=0.1.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Synchronous C API for the Rust reqwest_dav WebDAV client (librwdav)'
 arch=('x86_64')
 url='https://github.com/niuhuan/reqwest_dav'
 license=('MIT' 'Apache-2.0')
 depends=('glibc' 'gcc-libs' 'openssl')
-makedepends=('rust' 'cargo')
+makedepends=('rust' 'cargo' 'patchelf')
+options=('!strip')
 source=()
 sha256sums=()
 
@@ -16,12 +17,29 @@ build() {
   cd "$startdir"
   export CARGO_HOME="$srcdir/cargo-home"
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo build --release --manifest-path crate/Cargo.toml
+  # dylib 需要保留符号表与 .rustc 元数据，strip=symbols 会破坏它
+  export CARGO_PROFILE_RELEASE_STRIP=debuginfo
+
+  rm -rf "$srcdir/crate-work"
+  cp -a crate "$srcdir/crate-work"
+
+  # 1) cdylib：C ABI
+  sed -i 's/^crate-type = .*/crate-type = ["cdylib"]/' "$srcdir/crate-work/Cargo.toml"
+  cargo build --release --manifest-path "$srcdir/crate-work/Cargo.toml"
+  cp -f "$srcdir/target/release/librwdav.so" "$srcdir/librwdav.so"
+  patchelf --set-soname librwdav.so "$srcdir/librwdav.so"
+
+  # 2) dylib：Rust ABI
+  sed -i 's/^crate-type = .*/crate-type = ["dylib"]/' "$srcdir/crate-work/Cargo.toml"
+  cargo build --release --manifest-path "$srcdir/crate-work/Cargo.toml"
+  cp -f "$srcdir/target/release/librwdav.so" "$srcdir/librwdav-rsn.so"
+  patchelf --set-soname librwdav-rsn.so "$srcdir/librwdav-rsn.so"
 }
 
 package() {
-  install -Dm0755 "$srcdir/target/release/librwdav.so" "$pkgdir/usr/lib/librwdav.so"
-  install -Dm0644 "$srcdir/target/release/librwdav.a" "$pkgdir/usr/lib/librwdav.a"
+  install -Dm0755 "$srcdir/librwdav.so" "$pkgdir/usr/lib/librwdav.so"
+  strip --strip-unneeded "$pkgdir/usr/lib/librwdav.so"
+  install -Dm0755 "$srcdir/librwdav-rsn.so" "$pkgdir/usr/lib/librwdav-rsn.so"
   install -Dm0644 "$startdir/crate/rwdav.h" "$pkgdir/usr/include/rwdav.h"
   install -Dm0644 "$startdir/crate/rwdav.pc" "$pkgdir/usr/lib/pkgconfig/rwdav.pc"
 }

@@ -5,13 +5,14 @@
 
 pkgname=libp2p-lite-rsc
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Event-driven C API for the Rust libp2p crate without QUIC (libp2p-lite-rsc)'
 arch=('x86_64')
 url='https://github.com/libp2p/rust-libp2p'
 license=('MIT')
 depends=('glibc' 'gcc-libs')
-makedepends=('rust' 'cargo')
+makedepends=('rust' 'cargo' 'patchelf')
+options=('!strip')
 source=()
 sha256sums=()
 
@@ -40,15 +41,26 @@ build() {
 
   export CARGO_HOME="$srcdir/cargo-home"
   export CARGO_TARGET_DIR="$srcdir/target"
-  # 修正 SONAME：Cargo 产出 libp2p_lite_rsc.so，安装为 libp2p-lite-rsc.so 后
-  # 运行时加载器按 SONAME 查找，必须 embed 与安装名一致
-  export RUSTFLAGS="-C link-arg=-Wl,-soname,libp2p-lite-rsc.so"
+  # dylib 需要保留符号表与 .rustc 元数据，strip=symbols 会破坏它
+  export CARGO_PROFILE_RELEASE_STRIP=debuginfo
+
+  # 1) cdylib：C ABI（SONAME 用安装名，见下方 patchelf）
+  sed -i 's/^crate-type = .*/crate-type = ["cdylib"]/' crate-lite/Cargo.toml
   cargo build --release --manifest-path crate-lite/Cargo.toml
+  cp -f "$srcdir/target/release/libp2p_lite_rsc.so" "$srcdir/libp2p-lite-rsc.so"
+  patchelf --set-soname libp2p-lite-rsc.so "$srcdir/libp2p-lite-rsc.so"
+
+  # 2) dylib：Rust ABI
+  sed -i 's/^crate-type = .*/crate-type = ["dylib"]/' crate-lite/Cargo.toml
+  cargo build --release --manifest-path crate-lite/Cargo.toml
+  cp -f "$srcdir/target/release/libp2p_lite_rsc.so" "$srcdir/libp2p-lite-rsn.so"
+  patchelf --set-soname libp2p-lite-rsn.so "$srcdir/libp2p-lite-rsn.so"
 }
 
 package() {
-  install -Dm0755 "$srcdir/target/release/libp2p_lite_rsc.so" "$pkgdir/usr/lib/libp2p-lite-rsc.so"
-  install -Dm0644 "$srcdir/target/release/libp2p_lite_rsc.a"  "$pkgdir/usr/lib/libp2p-lite-rsc.a"
+  install -Dm0755 "$srcdir/libp2p-lite-rsc.so" "$pkgdir/usr/lib/libp2p-lite-rsc.so"
+  strip --strip-unneeded "$pkgdir/usr/lib/libp2p-lite-rsc.so"
+  install -Dm0755 "$srcdir/libp2p-lite-rsn.so" "$pkgdir/usr/lib/libp2p-lite-rsn.so"
   install -Dm0644 "$startdir/crate-lite/libp2p-lite-rsc.h"    "$pkgdir/usr/include/libp2p-lite-rsc.h"
   install -Dm0644 "$startdir/crate-lite/libp2p-lite-rsc.pc"   "$pkgdir/usr/lib/pkgconfig/libp2p-lite-rsc.pc"
 }
