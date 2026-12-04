@@ -1,0 +1,6 @@
+src/
+pkg/
+target/
+cargo-home/
+*.tar.*
+*.sig

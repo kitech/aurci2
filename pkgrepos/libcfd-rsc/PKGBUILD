@@ -1,0 +1,61 @@
+# Cloudflare Tunnel client library (libcfd) — Rust core, packaged for the -rsc series.
+# Step A: 产出 libcfd-rsc.so（cdylib）与 libcfd-rsn.so（dylib），并安装 5 个 examples。
+# 上游没有 C ABI；cdylib 本阶段暂无导出 C 符号，完整 C API 封装见 Step B。
+
+pkgname=libcfd-rsc
+pkgver=0.3.1
+pkgrel=1
+pkgdesc='Cloudflare Tunnel client library (libcfd): QUIC/HTTP2 edge, quick/named tunnels'
+arch=('x86_64')
+url='https://github.com/apersomany/libcfd'
+license=('Apache-2.0')
+depends=('glibc' 'gcc-libs')
+makedepends=('rust' 'cargo' 'git' 'gcc' 'patchelf')
+options=('!strip')
+source=("libcfd::git+https://github.com/apersomany/libcfd.git#tag=${pkgver}")
+sha256sums=('SKIP')
+
+_examples=(quick_tunnel h2_tunnel named_tunnel origin_ws_tcp axum_tunnel)
+
+build() {
+  cd "$srcdir/libcfd"
+  export CARGO_HOME="$srcdir/cargo-home"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  # dylib 需要保留符号表与 .rustc 元数据
+  export CARGO_PROFILE_RELEASE_STRIP=debuginfo
+
+  local manifest=crates/libcfd/Cargo.toml
+  cp -f "$manifest" "$manifest.orig"
+
+  # 上游 manifest 没有 [lib] 段：每遍从备份恢复，再追加所需 crate-type。
+  # 1) cdylib：C ABI
+  cp -f "$manifest.orig" "$manifest"
+  printf '\n[lib]\ncrate-type = ["cdylib"]\n' >> "$manifest"
+  cargo build --release -p libcfd --features axum-origin
+  cp -f "$CARGO_TARGET_DIR/release/liblibcfd.so" "$srcdir/libcfd-rsc.so"
+  patchelf --set-soname libcfd-rsc.so "$srcdir/libcfd-rsc.so"
+
+  # 2) dylib：Rust ABI
+  cp -f "$manifest.orig" "$manifest"
+  printf '\n[lib]\ncrate-type = ["dylib"]\n' >> "$manifest"
+  cargo build --release -p libcfd --features axum-origin
+  cp -f "$CARGO_TARGET_DIR/release/liblibcfd.so" "$srcdir/libcfd-rsn.so"
+  patchelf --set-soname libcfd-rsn.so "$srcdir/libcfd-rsn.so"
+
+  # 3) examples：默认 rlib 才能被 examples 链接（cdylib 不产生 rlib，cargo#6659）
+  cp -f "$manifest.orig" "$manifest"
+  cargo build --release -p libcfd --examples --features axum-origin
+}
+
+package() {
+  install -Dm0755 "$srcdir/libcfd-rsc.so" "$pkgdir/usr/lib/libcfd-rsc.so"
+  strip --strip-unneeded "$pkgdir/usr/lib/libcfd-rsc.so"
+  install -Dm0755 "$srcdir/libcfd-rsn.so" "$pkgdir/usr/lib/libcfd-rsn.so"
+
+  local ex
+  for ex in "${_examples[@]}"; do
+    install -Dm0755 "$srcdir/target/release/examples/$ex" \
+      "$pkgdir/usr/bin/libcfd-${ex//_/-}"
+    strip --strip-unneeded "$pkgdir/usr/bin/libcfd-${ex//_/-}"
+  done
+}
