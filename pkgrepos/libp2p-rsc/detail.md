@@ -1,9 +1,9 @@
 # libp2p-rsc 需求与设计记录
 
-基于 crate [`libp2p` 0.58.0](https://github.com/libp2p/rust-libp2p)（MIT，MSRV 1.88，
+基于 crate [`libp2p` 0.57.1](https://github.com/libp2p/rust-libp2p)（MIT，MSRV 1.88，
 edition 2024）自写 C API 绑定，产出 `libp2p-rsc.so`（cdylib，C ABI）与
 `libp2p-rsn.so`（dylib，Rust ABI）。上游 API（builder 链、各 Behaviour 构造、
-Swarm 方法、SwarmEvent 变体、DialOpts::connection_id）均已对照 0.58 源码逐条核实。
+Swarm 方法、SwarmEvent 变体、DialOpts::connection_id）均已对照 0.57.1 源码逐条核实。
 
 ## 1. 与 reqwest-dav-ffi 的差异
 
@@ -246,7 +246,7 @@ SwarmEvent 变体（已按源码核实）：
 | kad key、私钥 | hex |
 | PeerId / Multiaddr / topic / mode | UTF-8 字符串 |
 
-## 9. Rust 实现要点（全部对照 0.58 源码核实）
+## 9. Rust 实现要点（全部对照 0.57.1 源码核实）
 
 - builder 链：
 
@@ -300,7 +300,7 @@ upnp::tokio::Behaviour::default()                                 // tokio 专�
 
 - `depends=('glibc' 'gcc-libs')`（tcp/quic 栈无 openssl；websocket 才需要）。
 - `makedepends=('rust' 'cargo' 'patchelf')`；rust ≥1.88（edition 2024）。
-- license=('MIT')（libp2p 0.58 meta crate 仅 MIT）。
+- license=('MIT')（libp2p 0.57.1 meta crate 仅 MIT）。
 - features：`tcp dns quic yamux noise ed25519 ping identify gossipsub cbor
   request-response kad mdns relay dcutr autonat upnp tokio macros`。
 - 安装：`/usr/lib/libp2p-rsc.so`、`/usr/lib/libp2p-rsn.so`、

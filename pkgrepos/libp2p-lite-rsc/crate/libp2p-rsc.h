@@ -1,5 +1,5 @@
 /*
- * libp2p-rsc.h - C API for the Rust libp2p crate (0.58), via the
+ * libp2p-rsc.h - C API for the Rust libp2p crate (0.57.1), via the
  * libp2p-rsc package.  Full contract: /usr/share/doc/libp2p-rsc/detail.md
  * (source package ships detail.md next to the crate).
  *

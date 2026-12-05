@@ -6,7 +6,7 @@ includedir=${prefix}/include
 Name: libp2p-rsc
 Description: C API for the Rust crate libp2p (P2P networking)
 URL: https://github.com/libp2p/rust-libp2p
-Version: 0.1.0
+Version: 0.57.1
 Libs: -L${libdir} -lp2p-rsc
 Libs.private: -lpthread -lm -ldl
 Cflags: -I${includedir}

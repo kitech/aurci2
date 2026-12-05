@@ -31,13 +31,13 @@ build() {
 
   # 1) cdylib：C ABI
   sed -i 's/^crate-type = .*/crate-type = ["cdylib"]/' Cargo.toml
-  cargo build --release --features="$_features"
+  cargo build --release -j1 --features="$_features"
   cp -f "$srcdir/target/release/libopendal_c.so" "$srcdir/libopendal_c.so"
   patchelf --set-soname libopendal_c.so "$srcdir/libopendal_c.so"
 
   # 2) dylib：Rust ABI
   sed -i 's/^crate-type = .*/crate-type = ["dylib"]/' Cargo.toml
-  cargo build --release --features="$_features"
+  cargo build --release -j1 --features="$_features"
   cp -f "$srcdir/target/release/libopendal_c.so" "$srcdir/libopendal_c-rsn.so"
   patchelf --set-soname libopendal_c-rsn.so "$srcdir/libopendal_c-rsn.so"
 }

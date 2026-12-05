@@ -1,6 +1,6 @@
 [package]
 name = "l2p"
-version = "0.1.0"
+version = "0.57.1"
 edition = "2021"
 description = "Rust-C API for the libp2p crate (P2P networking)"
 license = "MIT"

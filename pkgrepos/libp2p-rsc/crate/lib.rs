@@ -1,4 +1,4 @@
-//! Rust-C API over the libp2p crate (0.58). Full contract: detail.md
+//! Rust-C API over the libp2p crate (0.57.1). Full contract: detail.md
 //!
 //! Model: every swarm runs a background task; commands go in through the
 //! API (blocking variants await a oneshot reply, `_async` variants return a

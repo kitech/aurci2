@@ -6,7 +6,7 @@ includedir=${prefix}/include
 Name: rwdav
 Description: Synchronous C API for the Rust crate reqwest_dav (WebDAV client)
 URL: https://github.com/niuhuan/reqwest_dav
-Version: 0.1.0
+Version: 0.3.3
 Libs: -lrwdav
 Libs.private: -lssl -lcrypto -ldl -lpthread -lm
 Cflags: -I${includedir}

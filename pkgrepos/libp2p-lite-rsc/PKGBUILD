@@ -4,8 +4,8 @@
 # 源码复用 ../libp2p-rsc/crate，构建时生成 lite 变体（单一事实源）。
 
 pkgname=libp2p-lite-rsc
-pkgver=0.1.0
-pkgrel=2
+pkgver=0.57.1
+pkgrel=1
 pkgdesc='Event-driven C API for the Rust libp2p crate without QUIC (libp2p-lite-rsc)'
 arch=('x86_64')
 url='https://github.com/libp2p/rust-libp2p'
@@ -39,6 +39,10 @@ build() {
   mv crate-lite/libp2p-rsc.h  crate-lite/libp2p-lite-rsc.h
   mv crate-lite/libp2p-rsc.pc crate-lite/libp2p-lite-rsc.pc
 
+  # 包版本唯一来源：$pkgver，构建时注入，升版本只改 PKGBUILD
+  sed -i "s/^version = .*/version = \"$pkgver\"/" crate-lite/Cargo.toml
+  sed -i "s/^Version: .*/Version: $pkgver/" crate-lite/libp2p-lite-rsc.pc
+
   export CARGO_HOME="$srcdir/cargo-home"
   export CARGO_TARGET_DIR="$srcdir/target"
   # dylib 需要保留符号表与 .rustc 元数据，strip=symbols 会破坏它
@@ -46,13 +50,13 @@ build() {
 
   # 1) cdylib：C ABI（SONAME 用安装名，见下方 patchelf）
   sed -i 's/^crate-type = .*/crate-type = ["cdylib"]/' crate-lite/Cargo.toml
-  cargo build --release --manifest-path crate-lite/Cargo.toml
+  cargo build --release -j1 --manifest-path crate-lite/Cargo.toml
   cp -f "$srcdir/target/release/libp2p_lite_rsc.so" "$srcdir/libp2p-lite-rsc.so"
   patchelf --set-soname libp2p-lite-rsc.so "$srcdir/libp2p-lite-rsc.so"
 
   # 2) dylib：Rust ABI
   sed -i 's/^crate-type = .*/crate-type = ["dylib"]/' crate-lite/Cargo.toml
-  cargo build --release --manifest-path crate-lite/Cargo.toml
+  cargo build --release -j1 --manifest-path crate-lite/Cargo.toml
   cp -f "$srcdir/target/release/libp2p_lite_rsc.so" "$srcdir/libp2p-lite-rsn.so"
   patchelf --set-soname libp2p-lite-rsn.so "$srcdir/libp2p-lite-rsn.so"
 }

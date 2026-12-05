@@ -33,8 +33,13 @@ build() {
   # 避免与上游 dylib/examples 的 crate-type fingerprint 互相干扰。
   rm -rf "$srcdir/libcfd-capi"
   cp -a "$startdir/crate" "$srcdir/libcfd-capi"
+
+  # 包版本唯一来源：$pkgver，构建时注入，升版本只改 PKGBUILD
+  sed -i "s/^version = .*/version = \"$pkgver\"/" "$srcdir/libcfd-capi/Cargo.toml"
+  sed -i "s/^Version: .*/Version: $pkgver/" "$srcdir/libcfd-capi/libcfd-rsc.pc"
+
   CARGO_TARGET_DIR="$srcdir/target-capi" \
-    cargo build --release --manifest-path "$srcdir/libcfd-capi/Cargo.toml"
+    cargo build --release -j1 --manifest-path "$srcdir/libcfd-capi/Cargo.toml"
   cp -f "$srcdir/target-capi/release/libcfd_rsc.so" "$srcdir/libcfd-rsc.so"
   patchelf --set-soname libcfd-rsc.so "$srcdir/libcfd-rsc.so"
 
@@ -42,14 +47,14 @@ build() {
   cp -f "$manifest.orig" "$manifest"
   printf '\n[lib]\ncrate-type = ["dylib"]\n' >> "$manifest"
   CARGO_TARGET_DIR="$srcdir/target" \
-    cargo build --release -p libcfd --features axum-origin
+    cargo build --release -j1 -p libcfd --features axum-origin
   cp -f "$srcdir/target/release/liblibcfd.so" "$srcdir/libcfd-rsn.so"
   patchelf --set-soname libcfd-rsn.so "$srcdir/libcfd-rsn.so"
 
   # 3) examples：恢复默认 rlib，才能被 examples 链接（cdylib 不产生 rlib，cargo#6659）
   cp -f "$manifest.orig" "$manifest"
   CARGO_TARGET_DIR="$srcdir/target" \
-    cargo build --release -p libcfd --examples --features axum-origin
+    cargo build --release -j1 -p libcfd --examples --features axum-origin
 }
 
 package() {
@@ -59,7 +64,7 @@ package() {
 
   install -Dm0644 "$startdir/crate/libcfd-rsc.h" \
     "$pkgdir/usr/include/libcfd-rsc.h"
-  install -Dm0644 "$startdir/crate/libcfd-rsc.pc" \
+  install -Dm0644 "$srcdir/libcfd-capi/libcfd-rsc.pc" \
     "$pkgdir/usr/lib/pkgconfig/libcfd-rsc.pc"
 
   local ex

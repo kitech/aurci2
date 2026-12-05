@@ -1,8 +1,8 @@
 # C API for the Rust crate reqwest_dav (WebDAV client)
 
 pkgname=reqwest-dav-rsc
-pkgver=0.1.0
-pkgrel=4
+pkgver=0.3.3
+pkgrel=1
 pkgdesc='Synchronous C API for the Rust reqwest_dav WebDAV client (librwdav)'
 arch=('x86_64')
 url='https://github.com/niuhuan/reqwest_dav'
@@ -23,15 +23,19 @@ build() {
   rm -rf "$srcdir/crate-work"
   cp -a crate "$srcdir/crate-work"
 
+  # 包版本唯一来源：$pkgver，构建时注入，升版本只改 PKGBUILD
+  sed -i "s/^version = .*/version = \"$pkgver\"/" "$srcdir/crate-work/Cargo.toml"
+  sed -i "s/^Version: .*/Version: $pkgver/" "$srcdir/crate-work/rwdav.pc"
+
   # 1) cdylib：C ABI
   sed -i 's/^crate-type = .*/crate-type = ["cdylib"]/' "$srcdir/crate-work/Cargo.toml"
-  cargo build --release --manifest-path "$srcdir/crate-work/Cargo.toml"
+  cargo build --release -j1 --manifest-path "$srcdir/crate-work/Cargo.toml"
   cp -f "$srcdir/target/release/librwdav.so" "$srcdir/librwdav.so"
   patchelf --set-soname librwdav.so "$srcdir/librwdav.so"
 
   # 2) dylib：Rust ABI
   sed -i 's/^crate-type = .*/crate-type = ["dylib"]/' "$srcdir/crate-work/Cargo.toml"
-  cargo build --release --manifest-path "$srcdir/crate-work/Cargo.toml"
+  cargo build --release -j1 --manifest-path "$srcdir/crate-work/Cargo.toml"
   cp -f "$srcdir/target/release/librwdav.so" "$srcdir/librwdav-rsn.so"
   patchelf --set-soname librwdav-rsn.so "$srcdir/librwdav-rsn.so"
 }
@@ -41,5 +45,5 @@ package() {
   strip --strip-unneeded "$pkgdir/usr/lib/librwdav.so"
   install -Dm0755 "$srcdir/librwdav-rsn.so" "$pkgdir/usr/lib/librwdav-rsn.so"
   install -Dm0644 "$startdir/crate/rwdav.h" "$pkgdir/usr/include/rwdav.h"
-  install -Dm0644 "$startdir/crate/rwdav.pc" "$pkgdir/usr/lib/pkgconfig/rwdav.pc"
+  install -Dm0644 "$srcdir/crate-work/rwdav.pc" "$pkgdir/usr/lib/pkgconfig/rwdav.pc"
 }
