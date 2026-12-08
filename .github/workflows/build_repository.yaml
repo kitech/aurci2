@@ -118,6 +118,7 @@ jobs:
           reqwest-dav-rsc
           lightpanda-bin
           lightpanda
+          ol
           obscura-browser-bin
           libp2p-rsc
           qt3-tde
