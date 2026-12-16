@@ -63,6 +63,9 @@ typedef struct l2p_result {
  *   l2p_swarm_external_addrs           JSON array of multiaddrs           len=strlen+1
  *   l2p_gossipsub_peer_topics          JSON object topic -> [peer ids]    len=strlen+1
  *   l2p_kad_get_providers              JSON array of peer ids             len=strlen+1
+ *   l2p_swarm_routing_peers            JSON array of peer ids             len=strlen+1
+ *   l2p_swarm_network_info             JSON object of connection counters  len=strlen+1
+ *   l2p_key_new_secp256k1 / _ecdsa     canonical hex private key (NUL-term.) len=strlen+1
  *   l2p_key_peer_id                    PeerId string (NUL-terminated)      len=strlen+1
  *   l2p_swarm_local_peer_id            PeerId string (NUL-terminated)      len=strlen+1
  *   l2p_peer_info                      identify info JSON (NUL-terminated) len=strlen+1
@@ -71,7 +74,7 @@ typedef struct l2p_result {
  *   l2p_ping                           RTT milliseconds decimal string     len=strlen+1
  *   l2p_identify_peer                  identify info JSON                  len=strlen+1
  *   l2p_kad_get_record                 record value raw bytes              len=bytes
- *   l2p_kad_get_closest_peers          JSON array of peer ids              len=strlen+1
+ *   l2p_kad_get_closest_peers          JSON array of {peer_id,addrs}        len=strlen+1
  *   l2p_next_event                     JSON event; no event = data NULL    len=strlen+1
  *   everything else on success, and
  *   all functions on failure           data NULL                            len=0
@@ -93,19 +96,34 @@ typedef struct l2p_result {
  *       encoding of the private key) --------------------------------------- */
 
 l2p_result l2p_key_new(void);
+l2p_result l2p_key_new_secp256k1(void);
+l2p_result l2p_key_new_ecdsa(void);
 l2p_result l2p_key_from_bytes(const char *hex);
 l2p_result l2p_key_from_seed(const char *seed_hex);
 l2p_result l2p_key_peer_id(const char *key_hex);
 
 /* ---- swarm lifecycle ------------------------------------------------------
  * config_json: all fields optional ({"listen":[...], "enable_mdns":false,
- * "enable_kad":true, "kad_mode":"client", "enable_identify":true,
+ * "enable_kad":true, "kad_mode":"client",  /* client|server|auto */ "enable_identify":true,
  * "enable_ping":true, "enable_gossipsub":true,
  * "enable_request_response":false, "request_response_protocol":"/app/req/1",
  * "enable_relay_client":false, "enable_relay_server":false,
  * "enable_dcutr":true, "enable_autonat":true, "enable_upnp":true,
  * "agent_version":"l2p-app/1.0", "idle_connection_timeout_secs":0,
- * "ping_interval_secs":15, "gossipsub_heartbeat_ms":1000}).
+ * "ping_interval_secs":15, "gossipsub_heartbeat_ms":1000,
+ * "gossipsub_mesh_n":6, "gossipsub_mesh_n_low":5, "gossipsub_mesh_n_high":12,
+ * "gossipsub_max_transmit_size":1048576,
+ * "gossipsub_validation_mode":"strict",  /* strict|permissive|anonymous|none */
+ * "gossipsub_flood_publish":false,
+ * "kad_bootstrap_peers":["/ip4/1.2.3.4/tcp/4001/p2p/12D3Koo..."],
+ * "kad_query_timeout_secs":60, "kad_parallelism":3,
+ * "dial_concurrency_factor":8, "max_negotiating_inbound_streams":128,
+ * "security":"noise",  /* noise|tls */
+ * "external_addresses":["/ip4/1.2.3.4/tcp/4001"],
+ * "max_established_connections":256, "max_pending_incoming_per_source":8,
+ * "max_pending_outgoing":64, "max_established_per_peer":4,
+ * "max_established_incoming":128, "max_established_outgoing":128,
+ * "max_memory_bytes":536870912}).
  * idle_connection_timeout_secs: 0 = no idle timeout.
  */
 
@@ -132,6 +150,7 @@ l2p_result l2p_ping(l2p_swarm *s, const char *peer_id, int64_t timeout_ms);
 l2p_result l2p_ping_async(l2p_swarm *s, const char *peer_id);
 l2p_result l2p_identify_peer(l2p_swarm *s, const char *peer_id, int64_t timeout_ms);
 l2p_result l2p_identify_peer_async(l2p_swarm *s, const char *peer_id);
+l2p_result l2p_identify_push(l2p_swarm *s, const char *peer_id);
 l2p_result l2p_peer_info(l2p_swarm *s, const char *peer_id);
 
 /* ---- state queries (immediate) ------------------------------------------- */
@@ -140,6 +159,8 @@ l2p_result l2p_swarm_connected_peers(l2p_swarm *s);
 l2p_result l2p_swarm_listen_addrs(l2p_swarm *s);
 l2p_result l2p_swarm_external_addrs(l2p_swarm *s);
 l2p_result l2p_gossipsub_peer_topics(l2p_swarm *s);
+l2p_result l2p_swarm_routing_peers(l2p_swarm *s);
+l2p_result l2p_swarm_network_info(l2p_swarm *s);
 
 /* ---- gossipsub (local, immediate) ---------------------------------------- */
 
@@ -179,9 +200,10 @@ l2p_result l2p_kad_get_closest_peers(l2p_swarm *s, const char *peer_id, int64_t 
 l2p_result l2p_kad_get_closest_peers_async(l2p_swarm *s, const char *peer_id);
 l2p_result l2p_kad_get_providers(l2p_swarm *s, const char *key_hex, int64_t timeout_ms);
 l2p_result l2p_kad_get_providers_async(l2p_swarm *s, const char *key_hex);
+l2p_result l2p_kad_remove_address(l2p_swarm *s, const char *peer_id, const char *addr);
 l2p_result l2p_kad_start_providing(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_stop_providing(l2p_swarm *s, const char *key_hex);
-l2p_result l2p_kad_set_mode(l2p_swarm *s, const char *mode); /* "server"/"client" */
+l2p_result l2p_kad_set_mode(l2p_swarm *s, const char *mode); /* "server"/"client"/"auto" */
 
 /* ---- relay ------------------------------------------------------------------
  * l2p_relay_reserve dials the relay and completes when the reservation is

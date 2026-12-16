@@ -13,9 +13,9 @@ path = "lib.rs"
 
 [dependencies]
 libp2p = { version = "0.57", features = [
-    "tcp", "dns", "quic", "yamux", "noise", "ed25519",
+    "tcp", "dns", "quic", "yamux", "noise", "ed25519", "ecdsa", "secp256k1", "tls",
     "ping", "identify", "gossipsub", "request-response", "cbor",
-    "kad", "mdns", "relay", "dcutr", "autonat", "upnp",
+    "kad", "mdns", "relay", "dcutr", "autonat", "upnp", "memory-connection-limits",
     "tokio", "macros",
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

@@ -162,6 +162,8 @@ enum Command {
     KadPutRecord { key: Vec<u8>, value: Vec<u8>, pending: Pending },
     KadClosest { peer: PeerId, pending: Pending },
     KadGetProviders { key: Vec<u8>, pending: Pending },
+    KadRemoveAddress { peer: PeerId, addr: String, pending: Pending },
+    IdentifyPush { peer: PeerId, pending: Pending },
     KadProvide { key: Vec<u8>, pending: Pending },
     KadUnprovide { key: Vec<u8>, pending: Pending },
     KadSetMode { mode: String, pending: Pending },
@@ -176,6 +178,8 @@ enum QueryKind {
     ListenAddrs,
     ExternalAddrs,
     GossipsubTopics,
+    RoutingPeers,
+    NetworkInfo,
 }
 
 pub struct L2pSwarm {
@@ -220,6 +224,26 @@ struct Config {
     idle_connection_timeout_secs: Option<u64>,
     ping_interval_secs: Option<u64>,
     gossipsub_heartbeat_ms: Option<u64>,
+    gossipsub_mesh_n: Option<usize>,
+    gossipsub_mesh_n_low: Option<usize>,
+    gossipsub_mesh_n_high: Option<usize>,
+    gossipsub_max_transmit_size: Option<usize>,
+    gossipsub_validation_mode: Option<String>,
+    gossipsub_flood_publish: Option<bool>,
+    kad_bootstrap_peers: Option<Vec<String>>,
+    kad_query_timeout_secs: Option<u64>,
+    kad_parallelism: Option<usize>,
+    dial_concurrency_factor: Option<u8>,
+    max_negotiating_inbound_streams: Option<usize>,
+    security: Option<String>,
+    external_addresses: Option<Vec<String>>,
+    max_established_connections: Option<u32>,
+    max_pending_incoming_per_source: Option<u32>,
+    max_pending_outgoing: Option<u32>,
+    max_established_per_peer: Option<u32>,
+    max_established_incoming: Option<u32>,
+    max_established_outgoing: Option<u32>,
+    max_memory_bytes: Option<usize>,
 }
 
 fn opt_bool(v: Option<bool>, default: bool) -> bool {
@@ -244,6 +268,8 @@ struct Behaviour {
     dcutr: Toggle<dcutr::Behaviour>,
     autonat: Toggle<autonat::v1::Behaviour>,
     upnp: Toggle<upnp::tokio::Behaviour>,
+    limits: libp2p::connection_limits::ConnectionLimits,
+    mem_limits: Toggle<libp2p::memory_connection_limits::Behaviour>,
 }
 
 fn parse_addr(s: &str) -> Result<Multiaddr, String> {
@@ -278,12 +304,25 @@ fn build_swarm(
         identify_cfg = identify_cfg.with_agent_version(agent.clone());
     }
 
-    let gossipsub_cfg = match cfg.gossipsub_heartbeat_ms {
-        Some(ms) => gossipsub::ConfigBuilder::default()
-            .heartbeat_interval(Duration::from_millis(ms))
-            .build()
-            .map_err(|e| format!("gossipsub config: {}", e))?,
-        None => gossipsub::Config::default(),
+    let gossipsub_cfg = {
+        let mut b = gossipsub::ConfigBuilder::default();
+        if let Some(ms) = cfg.gossipsub_heartbeat_ms {
+            b.heartbeat_interval(Duration::from_millis(ms));
+        }
+        if let Some(v) = cfg.gossipsub_mesh_n { b.mesh_n(v); }
+        if let Some(v) = cfg.gossipsub_mesh_n_low { b.mesh_n_low(v); }
+        if let Some(v) = cfg.gossipsub_mesh_n_high { b.mesh_n_high(v); }
+        if let Some(v) = cfg.gossipsub_max_transmit_size { b.max_transmit_size(v); }
+        if let Some(v) = cfg.gossipsub_flood_publish { b.flood_publish(v); }
+        match cfg.gossipsub_validation_mode.as_deref() {
+            Some("strict") => { b.validation_mode(gossipsub::ValidationMode::Strict); }
+            Some("permissive") => { b.validation_mode(gossipsub::ValidationMode::Permissive); }
+            Some("anonymous") => { b.validation_mode(gossipsub::ValidationMode::Anonymous); }
+            Some("none") => { b.validation_mode(gossipsub::ValidationMode::None); }
+            Some(other) if !other.is_empty() => return Err(format!("gossipsub validation mode: {}", other)),
+            _ => {}
+        }
+        b.build().map_err(|e| format!("gossipsub config: {}", e))?
     };
 
     let gossipsub = if opt_bool(cfg.enable_gossipsub, true) {
@@ -337,11 +376,17 @@ fn build_swarm(
                 local_peer_id,
                 kad::store::MemoryStore::new(local_peer_id),
             );
-            k.set_mode(if cfg.kad_mode.as_deref() == Some("server") {
-                Some(kad::Mode::Server)
-            } else {
-                Some(kad::Mode::Client)
+            k.set_mode(match cfg.kad_mode.as_deref() {
+                Some("server") => Some(kad::Mode::Server),
+                Some("auto") => Some(kad::Mode::Auto),
+                _ => Some(kad::Mode::Client),
             });
+            if let Some(secs) = cfg.kad_query_timeout_secs {
+                k.set_query_timeout(Duration::from_secs(secs));
+            }
+            if let Some(p) = cfg.kad_parallelism.and_then(std::num::NonZeroUsize::new) {
+                k.set_parallelism(p);
+            }
             k
         })),
         request_response: Toggle::from(request_response),
@@ -358,6 +403,17 @@ fn build_swarm(
             autonat::v1::Behaviour::new(local_peer_id, autonat::v1::Config::default())
         })),
         upnp: Toggle::from(opt_bool(cfg.enable_upnp, true).then(upnp::tokio::Behaviour::default)),
+        limits: {
+            let mut l = libp2p::connection_limits::ConnectionLimits::default();
+            if let Some(v) = cfg.max_established_connections { l = l.with_max_established(Some(v)); }
+            if let Some(v) = cfg.max_pending_incoming_per_source { l = l.with_max_pending_incoming_per_source(Some(v)); }
+            if let Some(v) = cfg.max_pending_outgoing { l = l.with_max_pending_outgoing(Some(v)); }
+            if let Some(v) = cfg.max_established_per_peer { l = l.with_max_established_per_peer(Some(v)); }
+            if let Some(v) = cfg.max_established_incoming { l = l.with_max_established_incoming(Some(v)); }
+            if let Some(v) = cfg.max_established_outgoing { l = l.with_max_established_outgoing(Some(v)); }
+            l
+        },
+        mem_limits: Toggle::from(cfg.max_memory_bytes.map(libp2p::memory_connection_limits::Behaviour::with_max_bytes)),
     };
 
     let idle_secs = cfg.idle_connection_timeout_secs.unwrap_or(0);
@@ -367,34 +423,119 @@ fn build_swarm(
         Duration::from_secs(idle_secs)
     };
 
-    let b = SwarmBuilder::with_existing_identity(keypair)
-        .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )
-        .map_err(|e| format!("tcp transport: {}", e))?
-        .with_quic()
-        .with_dns()
-        .map_err(|e| format!("dns: {}", e))?;
-
-    if opt_bool(cfg.enable_relay_client, false) {
-        Ok(b.with_relay_client(noise::Config::new, yamux::Config::default)
-            .map_err(|e| format!("relay client transport: {}", e))?
-            .with_behaviour(|_, relay| Behaviour {
-                relay_client: Toggle::from(Some(relay)),
-                ..behaviour
-            })
-            .map_err(|e| format!("behaviour: {}", e))?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(idle))
-            .build())
+    let mut swarm = if cfg.security.as_deref() == Some("tls") {
+        let b = SwarmBuilder::with_existing_identity(keypair)
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                libp2p::tls::Config::new,
+                yamux::Config::default,
+            )
+            .map_err(|e| format!("tcp transport: {}", e))?
+            .with_quic()
+            .with_dns()
+            .map_err(|e| format!("dns: {}", e))?;
+        if opt_bool(cfg.enable_relay_client, false) {
+            b.with_relay_client(libp2p::tls::Config::new, yamux::Config::default)
+                .map_err(|e| format!("relay client transport: {}", e))?
+                .with_behaviour(|_, relay| Behaviour {
+                    relay_client: Toggle::from(Some(relay)),
+                    ..behaviour
+                })
+                .map_err(|e| format!("behaviour: {}", e))?
+                .with_swarm_config(|mut c| {
+                    c = c.with_idle_connection_timeout(idle);
+                    if let Some(f) = cfg.dial_concurrency_factor.and_then(std::num::NonZeroU8::new) {
+                        c = c.with_dial_concurrency_factor(f);
+                    }
+                    if let Some(v) = cfg.max_negotiating_inbound_streams {
+                        c = c.with_max_negotiating_inbound_streams(v);
+                    }
+                    c
+                })
+                .build()
+        } else {
+            b.with_behaviour(|_| behaviour)
+                .map_err(|e| format!("behaviour: {}", e))?
+                .with_swarm_config(|mut c| {
+                    c = c.with_idle_connection_timeout(idle);
+                    if let Some(f) = cfg.dial_concurrency_factor.and_then(std::num::NonZeroU8::new) {
+                        c = c.with_dial_concurrency_factor(f);
+                    }
+                    if let Some(v) = cfg.max_negotiating_inbound_streams {
+                        c = c.with_max_negotiating_inbound_streams(v);
+                    }
+                    c
+                })
+                .build()
+        }
     } else {
-        Ok(b.with_behaviour(|_| behaviour)
-            .map_err(|e| format!("behaviour: {}", e))?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(idle))
-            .build())
+        let b = SwarmBuilder::with_existing_identity(keypair)
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )
+            .map_err(|e| format!("tcp transport: {}", e))?
+            .with_quic()
+            .with_dns()
+            .map_err(|e| format!("dns: {}", e))?;
+        if opt_bool(cfg.enable_relay_client, false) {
+            b.with_relay_client(noise::Config::new, yamux::Config::default)
+                .map_err(|e| format!("relay client transport: {}", e))?
+                .with_behaviour(|_, relay| Behaviour {
+                    relay_client: Toggle::from(Some(relay)),
+                    ..behaviour
+                })
+                .map_err(|e| format!("behaviour: {}", e))?
+                .with_swarm_config(|mut c| {
+                    c = c.with_idle_connection_timeout(idle);
+                    if let Some(f) = cfg.dial_concurrency_factor.and_then(std::num::NonZeroU8::new) {
+                        c = c.with_dial_concurrency_factor(f);
+                    }
+                    if let Some(v) = cfg.max_negotiating_inbound_streams {
+                        c = c.with_max_negotiating_inbound_streams(v);
+                    }
+                    c
+                })
+                .build()
+        } else {
+            b.with_behaviour(|_| behaviour)
+                .map_err(|e| format!("behaviour: {}", e))?
+                .with_swarm_config(|mut c| {
+                    c = c.with_idle_connection_timeout(idle);
+                    if let Some(f) = cfg.dial_concurrency_factor.and_then(std::num::NonZeroU8::new) {
+                        c = c.with_dial_concurrency_factor(f);
+                    }
+                    if let Some(v) = cfg.max_negotiating_inbound_streams {
+                        c = c.with_max_negotiating_inbound_streams(v);
+                    }
+                    c
+                })
+                .build()
+        }
+    };
+
+    if let Some(addrs) = &cfg.external_addresses {
+        for s in addrs {
+            swarm.add_external_address(parse_addr(s)?);
+        }
     }
+
+    if let Some(peers) = &cfg.kad_bootstrap_peers {
+        if let Some(k) = swarm.behaviour_mut().kad.as_mut() {
+            for s in peers {
+                let addr = parse_addr(s)?;
+                match addr_with_peer(&addr) {
+                    Some(peer) => { k.add_address(&peer, addr); }
+                    None => return Err(format!("kad bootstrap peer needs /p2p/<id>: {}", s)),
+                }
+            }
+            let _ = k.bootstrap();
+        }
+    }
+    Ok(swarm)
 }
 
 
@@ -561,6 +702,15 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
                 }
             }
         }
+        Command::IdentifyPush { peer, pending } => {
+            match swarm.behaviour_mut().identify.as_mut() {
+                Some(k) => {
+                    k.push(std::iter::once(peer));
+                    reply_now(st, ev_tx, pending, Ok(Outcome::Null));
+                }
+                None => reply_now(st, ev_tx, pending, Err("identify disabled".to_string())),
+            }
+        }
         Command::PeerInfo { peer, pending } => {
             match st.ident_cache.get(&peer) {
                 Some(info) => reply_now(st, ev_tx, pending, Ok(Outcome::Str(info.to_string()))),
@@ -682,6 +832,31 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
                     }
                     None => Err("gossipsub disabled".to_string()),
                 },
+                QueryKind::RoutingPeers => {
+                    let mut list: Vec<String> = Vec::new();
+                    if let Some(k) = swarm.behaviour_mut().kad.as_mut() {
+                        for bucket in k.kbuckets() {
+                            for entry in bucket.iter() {
+                                list.push(entry.node.key.preimage().to_string());
+                            }
+                        }
+                    }
+                    Ok(Outcome::Str(Value::Array(list.into_iter().map(Value::String).collect()).to_string()))
+                }
+                QueryKind::NetworkInfo => {
+                    let info = swarm.network_info();
+                    let c = info.connection_counters();
+                    Ok(Outcome::Str(json!({
+                        "num_peers": info.num_peers(),
+                        "num_connections": c.num_connections(),
+                        "num_pending": c.num_pending(),
+                        "num_pending_incoming": c.num_pending_incoming(),
+                        "num_pending_outgoing": c.num_pending_outgoing(),
+                        "num_established": c.num_established(),
+                        "num_established_incoming": c.num_established_incoming(),
+                        "num_established_outgoing": c.num_established_outgoing(),
+                    }).to_string()))
+                }
             };
             reply_now(st, ev_tx, pending, outcome);
         }
@@ -702,7 +877,7 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
             }
         }
         Command::KadSetMode { mode, pending } => {
-            let m = match mode.as_str() { "server" => kad::Mode::Server, "client" => kad::Mode::Client, _ => { reply_now(st, ev_tx, pending, Err(format!("l2p_kad_set_mode('{}'): invalid mode", mode))); return; } };
+            let m = match mode.as_str() { "server" => kad::Mode::Server, "client" => kad::Mode::Client, "auto" => kad::Mode::Auto, _ => { reply_now(st, ev_tx, pending, Err(format!("l2p_kad_set_mode('{}'): invalid mode", mode))); return; } };
             match swarm.behaviour_mut().kad.as_mut() {
                 Some(k) => {
                     k.set_mode(Some(m));
@@ -710,6 +885,18 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
                 }
                 None => reply_now(st, ev_tx, pending,
                     Err("l2p_kad_set_mode: kad disabled".to_string())),
+            }
+        }
+        Command::KadRemoveAddress { peer, addr, pending } => {
+            let res = parse_addr(&addr).and_then(|a| {
+                swarm.behaviour_mut().kad.as_mut()
+                    .ok_or_else(|| "kad disabled".to_string())
+                    .map(|k| k.remove_address(&peer, &a))
+            });
+            match res {
+                Ok(Some(_)) => reply_now(st, ev_tx, pending, Ok(Outcome::Null)),
+                Ok(None) => reply_now(st, ev_tx, pending, Err(format!("l2p_kad_remove_address('{}'): address not found", peer))),
+                Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_kad_remove_address: {}", e))),
             }
         }
         Command::RelayReserve { relay_peer, pending } => {
@@ -922,10 +1109,12 @@ fn on_behaviour_event(
                     if let Some(pid) = pid { st.complete(ev_tx, pid, Err(format!("l2p_kad_put_record: {}", e))); }
                 }
                 kad::QueryResult::GetClosestPeers(Ok(peers)) => {
-                    let list: Vec<String> = peers.peers.iter().map(|p| p.peer_id.to_string()).collect();
+                    let list: Vec<Value> = peers.peers.iter().map(|p| json!({
+                        "peer_id": p.peer_id.to_string(),
+                        "addrs": p.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                    })).collect();
                     if let Some(pid) = pid {
-                        let arr = Value::Array(list.into_iter().map(Value::String).collect());
-                        st.complete(ev_tx, pid, Ok(Outcome::Str(arr.to_string())));
+                        st.complete(ev_tx, pid, Ok(Outcome::Str(Value::Array(list).to_string())));
                     }
                 }
                 kad::QueryResult::GetClosestPeers(Err(e)) => {
@@ -1139,6 +1328,22 @@ pub extern "C" fn l2p_key_from_seed(seed_hex: *const c_char) -> L2pResult {
             Ok(key) => ok_str(&hex::encode(key.to_protobuf_encoding().expect("ed25519 encoding"))),
             Err(e) => fail(LP2P_ERR, format!("l2p_key_from_seed: {}", e)),
         }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_key_new_secp256k1() -> L2pResult {
+    guard("l2p_key_new_secp256k1", || {
+        let key = libp2p::identity::Keypair::generate_secp256k1();
+        ok_str(&hex::encode(key.to_protobuf_encoding().expect("key encoding")))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_key_new_ecdsa() -> L2pResult {
+    guard("l2p_key_new_ecdsa", || {
+        let key = libp2p::identity::Keypair::generate_ecdsa();
+        ok_str(&hex::encode(key.to_protobuf_encoding().expect("key encoding")))
     })
 }
 
@@ -1480,6 +1685,27 @@ pub extern "C" fn l2p_identify_peer_async(s: *mut L2pSwarm, peer_id: *const c_ch
 }
 
 #[no_mangle]
+pub extern "C" fn l2p_identify_push(s: *mut L2pSwarm, peer_id: *const c_char) -> L2pResult {
+    guard("l2p_identify_push", || unsafe {
+        let swarm = match swarm_ref(s) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let p = match arg_str(peer_id) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let peer = match parse_peer(&p) {
+            Ok(v) => v,
+            Err(e) => return fail(LP2P_ERR, format!("l2p_identify_push: {}", e)),
+        };
+        send_blocking(swarm, "l2p_identify_push", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::IdentifyPush { peer, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn l2p_peer_info(s: *mut L2pSwarm, peer_id: *const c_char) -> L2pResult {
     guard("l2p_peer_info", || unsafe {
         let swarm = match swarm_ref(s) {
@@ -1540,6 +1766,26 @@ pub extern "C" fn l2p_gossipsub_peer_topics(s: *mut L2pSwarm) -> L2pResult {
         let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
         send_blocking(swarm, "l2p_gossipsub_peer_topics", LP2P_TIMEOUT_FOREVER, |id, reply| {
             Command::Query { kind: QueryKind::GossipsubTopics, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_swarm_routing_peers(s: *mut L2pSwarm) -> L2pResult {
+    guard("l2p_swarm_routing_peers", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        send_blocking(swarm, "l2p_swarm_routing_peers", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::Query { kind: QueryKind::RoutingPeers, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_swarm_network_info(s: *mut L2pSwarm) -> L2pResult {
+    guard("l2p_swarm_network_info", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        send_blocking(swarm, "l2p_swarm_network_info", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::Query { kind: QueryKind::NetworkInfo, pending: Pending { id, reply } }
         })
     })
 }
@@ -1977,6 +2223,26 @@ pub extern "C" fn l2p_kad_get_providers_async(s: *mut L2pSwarm, key_hex: *const 
         send_async(swarm, |id, reply| Command::KadGetProviders {
             key,
             pending: Pending { id, reply },
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_kad_remove_address(
+    s: *mut L2pSwarm,
+    peer_id: *const c_char,
+    addr: *const c_char,
+) -> L2pResult {
+    guard("l2p_kad_remove_address", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let p = match arg_str(peer_id) { Ok(v) => v, Err(r) => return r };
+        let a = match arg_str(addr) { Ok(v) => v, Err(r) => return r };
+        let peer = match parse_peer(&p) {
+            Ok(v) => v,
+            Err(e) => return fail(LP2P_ERR, format!("l2p_kad_remove_address: {}", e)),
+        };
+        send_blocking(swarm, "l2p_kad_remove_address", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::KadRemoveAddress { peer, addr: a, pending: Pending { id, reply } }
         })
     })
 }

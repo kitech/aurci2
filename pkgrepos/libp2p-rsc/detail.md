@@ -67,12 +67,14 @@ data/len 语义：
 | swarm_external_addrs | JSON 数组（multiaddr 字符串） | strlen+1 |
 | gossipsub_peer_topics | JSON 对象 topic -> [peer id] | strlen+1 |
 | kad_get_providers | JSON 数组（peer id 字符串） | strlen+1 |
+| swarm_routing_peers | JSON 数组（peer id 字符串） | strlen+1 |
+| swarm_network_info | JSON 对象（连接计数） | strlen+1 |
 | key_peer_id / swarm_local_peer_id | PeerId 字符串 | strlen+1 |
 | peer_info | identify info JSON | strlen+1 |
 | *_async | command_id 十进制字符串 | strlen+1 |
 | ping | RTT 毫秒十进制字符串 | strlen+1 |
 | kad_get_record | 记录值原始字节 | 字节数 |
-| kad_get_closest_peers | JSON 数组 | strlen+1 |
+| kad_get_closest_peers | JSON 数组（{peer_id, addrs}） | strlen+1 |
 | next_event | JSON 事件；无事件超时 = data NULL | strlen+1 |
 | 其余成功 / 全部失败 | NULL | 0 |
 
@@ -106,17 +108,21 @@ l2p_result l2p_dial_async(l2p_swarm *s, const char *addr);
 - dial 两段式：命令回执只覆盖 `swarm.dial()` 的同步错误（地址解析/立即失败），
   终态由 connection_id 配对事件给出。
 
-## 6. v1.0 函数清单（49 个导出符号）
+## 6. v1.0 函数清单（55 个导出符号）
 
-身份密钥（3）：
+身份密钥（6）：
 
 ```c
 l2p_result l2p_key_new(void);
+l2p_result l2p_key_new_secp256k1(void);
+l2p_result l2p_key_new_ecdsa(void);
 l2p_result l2p_key_from_bytes(const char *hex);
+l2p_result l2p_key_from_seed(const char *seed_hex);
 l2p_result l2p_key_peer_id(const char *key_hex);
 ```
 
-（仅 ed25519；hex = libp2p-identity 的 protobuf 编码私钥。）
+（`key_new` 默认 ed25519；`_secp256k1`/`_ecdsa` 需 Cargo feature `secp256k1`/`ecdsa`；
+hex = libp2p-identity 的 protobuf 编码私钥。）
 
 Swarm 生命周期（4）：
 
@@ -138,11 +144,25 @@ config_json 全字段可选（未写字段按缺省）：
   "enable_relay_client":false, "enable_relay_server":false,
   "enable_dcutr":true, "enable_autonat":true, "enable_upnp":true,
   "agent_version":"l2p-app/1.0", "idle_connection_timeout_secs":0,
-  "ping_interval_secs":15, "gossipsub_heartbeat_ms":1000 }
+  "ping_interval_secs":15, "gossipsub_heartbeat_ms":1000,
+  "gossipsub_mesh_n":6, "gossipsub_mesh_n_low":5, "gossipsub_mesh_n_high":12,
+  "gossipsub_max_transmit_size":1048576,
+  "gossipsub_validation_mode":"strict", "gossipsub_flood_publish":false,
+  "kad_bootstrap_peers":["/ip4/1.2.3.4/tcp/4001/p2p/12D3Koo..."],
+  "kad_query_timeout_secs":60, "kad_parallelism":3,
+  "dial_concurrency_factor":8, "max_negotiating_inbound_streams":128,
+  "security":"noise", "external_addresses":["/ip4/1.2.3.4/tcp/4001"],
+  "max_established_connections":256, "max_pending_incoming_per_source":8,
+  "max_pending_outgoing":64, "max_established_per_peer":4,
+  "max_established_incoming":128, "max_established_outgoing":128,
+  "max_memory_bytes":536870912 }
 ```
 
-传输栈固定 tcp+noise+yamux+quic+dns（不设开关；websocket/webtransport 不进
-v1 二进制）。`idle_connection_timeout_secs: 0` = u64::MAX。
+传输栈：tcp+noise（或 `security:"tls"`）+yamux+quic+dns（不设 transport 开关；
+websocket/webtransport 不进 v1 二进制）。`external_addresses` 等价于
+AddrsFactory 的静态地址注入；`max_*` 字段与 `max_memory_bytes` 对应连接/
+内存资源限制（`connection_limits` + `memory_connection_limits`）。
+`idle_connection_timeout_secs: 0` = u64::MAX。
 
 网络命令（11）：
 
@@ -157,11 +177,13 @@ l2p_result l2p_ping(l2p_swarm *s, const char *peer_id, int64_t timeout_ms);
 l2p_result l2p_ping_async(l2p_swarm *s, const char *peer_id);
 l2p_result l2p_identify_peer(l2p_swarm *s, const char *peer_id, int64_t timeout_ms);
 l2p_result l2p_identify_peer_async(l2p_swarm *s, const char *peer_id);
+l2p_result l2p_identify_push(l2p_swarm *s, const char *peer_id);
 l2p_result l2p_peer_info(l2p_swarm *s, const char *peer_id);
 ```
 
 - identify 无主动请求 API（连接时自动交换）：identify_peer = 缓存命中即返回，
   否则登记 pending 等下一次 identify 交换（新连接触发）。
+- identify_push 主动向该 peer 推送本端 identify 信息。
 - ping 由 behaviour 自动周期执行：l2p_ping = 等待该 peer 的下一个 RTT 样本。
 
 状态查询（4，本地即时；data 为 JSON 字符串）：
@@ -171,6 +193,8 @@ l2p_result l2p_swarm_connected_peers(l2p_swarm *s);   /* [peer id] */
 l2p_result l2p_swarm_listen_addrs(l2p_swarm *s);      /* [multiaddr] */
 l2p_result l2p_swarm_external_addrs(l2p_swarm *s);    /* [multiaddr] */
 l2p_result l2p_gossipsub_peer_topics(l2p_swarm *s);   /* {topic: [peer id]} */
+l2p_result l2p_swarm_routing_peers(l2p_swarm *s);     /* kad 路由表 [peer id] */
+l2p_result l2p_swarm_network_info(l2p_swarm *s);      /* 连接计数 JSON */
 ```
 
 gossipsub（3，本地即时）：
@@ -214,9 +238,10 @@ l2p_result l2p_kad_get_closest_peers(l2p_swarm *s, const char *peer_id, int64_t 
 l2p_result l2p_kad_get_closest_peers_async(l2p_swarm *s, const char *peer_id);
 l2p_result l2p_kad_get_providers(l2p_swarm *s, const char *key_hex, int64_t timeout_ms);
 l2p_result l2p_kad_get_providers_async(l2p_swarm *s, const char *key_hex);
+l2p_result l2p_kad_remove_address(l2p_swarm *s, const char *peer_id, const char *addr);
 l2p_result l2p_kad_start_providing(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_stop_providing(l2p_swarm *s, const char *key_hex);
-l2p_result l2p_kad_set_mode(l2p_swarm *s, const char *mode); /* "server"/"client" */
+l2p_result l2p_kad_set_mode(l2p_swarm *s, const char *mode); /* "server"/"client"/"auto" */
 ```
 
 relay（2）：
@@ -321,8 +346,9 @@ upnp::tokio::Behaviour::default()                                 // tokio 专�
 - `depends=('glibc' 'gcc-libs')`（tcp/quic 栈无 openssl；websocket 才需要）。
 - `makedepends=('rust' 'cargo' 'patchelf')`；rust ≥1.88（edition 2024）。
 - license=('MIT')（libp2p 0.57.1 meta crate 仅 MIT）。
-- features：`tcp dns quic yamux noise ed25519 ping identify gossipsub cbor
-  request-response kad mdns relay dcutr autonat upnp tokio macros`。
+- features：`tcp dns quic yamux noise ed25519 ecdsa secp256k1 tls ping identify
+  gossipsub cbor request-response kad mdns relay dcutr autonat upnp
+  memory-connection-limits tokio macros`。
 - 安装：`/usr/lib/libp2p-rsc.so`、`/usr/lib/libp2p-rsn.so`、
   `/usr/include/libp2p-rsc.h`、`/usr/lib/pkgconfig/libp2p-rsc.pc`。
 - 不加版本化 SONAME（第一版裸 .so，构建后用 `patchelf --set-soname` 对齐安装名）。暂不加 CI 列表，编译通过后加。
