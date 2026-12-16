@@ -61,6 +61,12 @@ data/len 语义：
 | 函数 | data | len |
 |---|---|---|
 | key_new / key_from_bytes | 规范化 hex 私钥（NUL 结尾） | strlen+1 |
+| key_from_seed | 规范化 hex 私钥（NUL 结尾） | strlen+1 |
+| swarm_connected_peers | JSON 数组（peer id 字符串） | strlen+1 |
+| swarm_listen_addrs | JSON 数组（multiaddr 字符串） | strlen+1 |
+| swarm_external_addrs | JSON 数组（multiaddr 字符串） | strlen+1 |
+| gossipsub_peer_topics | JSON 对象 topic -> [peer id] | strlen+1 |
+| kad_get_providers | JSON 数组（peer id 字符串） | strlen+1 |
 | key_peer_id / swarm_local_peer_id | PeerId 字符串 | strlen+1 |
 | peer_info | identify info JSON | strlen+1 |
 | *_async | command_id 十进制字符串 | strlen+1 |
@@ -100,7 +106,7 @@ l2p_result l2p_dial_async(l2p_swarm *s, const char *addr);
 - dial 两段式：命令回执只覆盖 `swarm.dial()` 的同步错误（地址解析/立即失败），
   终态由 connection_id 配对事件给出。
 
-## 6. v1.0 函数清单（42 个导出符号）
+## 6. v1.0 函数清单（49 个导出符号）
 
 身份密钥（3）：
 
@@ -118,7 +124,7 @@ Swarm 生命周期（4）：
 l2p_result l2p_swarm_new(const char *key_hex, const char *config_json,
                          l2p_swarm **out);
 l2p_result l2p_swarm_local_peer_id(l2p_swarm *s);
-l2p_result l2p_swarm_free(l2p_swarm *s);   /* Shutdown + join task + 清理 */
+void       l2p_swarm_free(l2p_swarm *s);   /* Shutdown + join task + 清理；NULL-safe */
 l2p_result l2p_next_event(l2p_swarm *s, int64_t timeout_ms);
 ```
 
@@ -157,6 +163,15 @@ l2p_result l2p_peer_info(l2p_swarm *s, const char *peer_id);
 - identify 无主动请求 API（连接时自动交换）：identify_peer = 缓存命中即返回，
   否则登记 pending 等下一次 identify 交换（新连接触发）。
 - ping 由 behaviour 自动周期执行：l2p_ping = 等待该 peer 的下一个 RTT 样本。
+
+状态查询（4，本地即时；data 为 JSON 字符串）：
+
+```c
+l2p_result l2p_swarm_connected_peers(l2p_swarm *s);   /* [peer id] */
+l2p_result l2p_swarm_listen_addrs(l2p_swarm *s);      /* [multiaddr] */
+l2p_result l2p_swarm_external_addrs(l2p_swarm *s);    /* [multiaddr] */
+l2p_result l2p_gossipsub_peer_topics(l2p_swarm *s);   /* {topic: [peer id]} */
+```
 
 gossipsub（3，本地即时）：
 
@@ -197,6 +212,8 @@ l2p_result l2p_kad_put_record_async(l2p_swarm *s, const char *key_hex,
                                     const unsigned char *val, size_t len);
 l2p_result l2p_kad_get_closest_peers(l2p_swarm *s, const char *peer_id, int64_t timeout_ms);
 l2p_result l2p_kad_get_closest_peers_async(l2p_swarm *s, const char *peer_id);
+l2p_result l2p_kad_get_providers(l2p_swarm *s, const char *key_hex, int64_t timeout_ms);
+l2p_result l2p_kad_get_providers_async(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_start_providing(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_stop_providing(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_set_mode(l2p_swarm *s, const char *mode); /* "server"/"client" */
@@ -230,6 +247,9 @@ SwarmEvent 变体（已按源码核实）：
 | identify | identify::Event::Received（info + rtt） |
 | gossipsub_message / gossipsub_subscribed / gossipsub_unsubscribed / gossipsub_not_supported / gossipsub_slow_peer | gossipsub::Event |
 | request_response_inbound / request_response_outbound | request_response::Event::Message（Request/Response 分支） |
+| request_response_outbound_failure | Event::OutboundFailure（peer/request_id/error） |
+| request_response_inbound_failure | Event::InboundFailure（peer/request_id/error） |
+| request_response_response_sent | Event::ResponseSent（peer/request_id） |
 | kad_record / kad_routing_updated / kad_query_progressed | kad::Event（OutboundQueryProgressed 按 QueryId） |
 | mdns_discovered / mdns_expired | mdns::Event::Discovered / Expired |
 | upnp_new_external_addr / upnp_gateway_not_found / upnp_non_routable_gateway | upnp::Event |

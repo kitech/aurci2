@@ -161,12 +161,21 @@ enum Command {
     KadGetRecord { key: Vec<u8>, pending: Pending },
     KadPutRecord { key: Vec<u8>, value: Vec<u8>, pending: Pending },
     KadClosest { peer: PeerId, pending: Pending },
+    KadGetProviders { key: Vec<u8>, pending: Pending },
     KadProvide { key: Vec<u8>, pending: Pending },
     KadUnprovide { key: Vec<u8>, pending: Pending },
     KadSetMode { mode: String, pending: Pending },
     RelayReserve { relay_peer: PeerId, pending: Pending },
     RelayCancel { relay_peer: PeerId, pending: Pending },
+    Query { kind: QueryKind, pending: Pending },
     Shutdown(oneshot::Sender<()>),
+}
+
+enum QueryKind {
+    ConnectedPeers,
+    ListenAddrs,
+    ExternalAddrs,
+    GossipsubTopics,
 }
 
 pub struct L2pSwarm {
@@ -398,6 +407,7 @@ struct TaskState {
     by_conn: HashMap<libp2p::swarm::ConnectionId, u64>,
     by_listener: HashMap<ListenerId, u64>,
     by_query: HashMap<kad::QueryId, u64>,
+    provider_acc: HashMap<kad::QueryId, Vec<String>>,
     by_req: HashMap<request_response::OutboundRequestId, u64>,
     ping_waiters: HashMap<PeerId, u64>,
     ident_waiters: HashMap<PeerId, u64>,
@@ -450,6 +460,7 @@ async fn run_task(
         by_conn: HashMap::new(),
         by_listener: HashMap::new(),
         by_query: HashMap::new(),
+        provider_acc: HashMap::new(),
         by_req: HashMap::new(),
         ping_waiters: HashMap::new(),
         ident_waiters: HashMap::new(),
@@ -636,6 +647,43 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
                 Ok(query_id) => { st.by_query.insert(query_id, pending.id); st.pending.insert(pending.id, pending); }
                 Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_kad_get_closest_peers: {}", e))),
             }
+        }
+        Command::KadGetProviders { key, pending } => {
+            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| "kad disabled".to_string())
+                .map(|k| k.get_providers(kad::RecordKey::new(&key)))
+            {
+                Ok(query_id) => { st.by_query.insert(query_id, pending.id); st.pending.insert(pending.id, pending); }
+                Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_kad_get_providers: {}", e))),
+            }
+        }
+        Command::Query { kind, pending } => {
+            let outcome = match kind {
+                QueryKind::ConnectedPeers => {
+                    let list: Vec<Value> = swarm.connected_peers().map(|p| Value::String(p.to_string())).collect();
+                    Ok(Outcome::Str(Value::Array(list).to_string()))
+                }
+                QueryKind::ListenAddrs => {
+                    let list: Vec<Value> = swarm.listeners().map(|a| Value::String(a.to_string())).collect();
+                    Ok(Outcome::Str(Value::Array(list).to_string()))
+                }
+                QueryKind::ExternalAddrs => {
+                    let list: Vec<Value> = swarm.external_addresses().map(|a| Value::String(a.to_string())).collect();
+                    Ok(Outcome::Str(Value::Array(list).to_string()))
+                }
+                QueryKind::GossipsubTopics => match swarm.behaviour().gossipsub.as_ref() {
+                    Some(g) => {
+                        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+                        for (peer, topics) in g.all_peers() {
+                            for t in topics {
+                                map.entry(t.to_string()).or_default().push(peer.to_string());
+                            }
+                        }
+                        Ok(Outcome::Str(serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string())))
+                    }
+                    None => Err("gossipsub disabled".to_string()),
+                },
+            };
+            reply_now(st, ev_tx, pending, outcome);
         }
         Command::KadProvide { key, pending } => {
             match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| "kad disabled".to_string()).and_then(|k| k.start_providing(kad::RecordKey::new(&key)).map_err(|e| e.to_string())) {
@@ -883,6 +931,23 @@ fn on_behaviour_event(
                 kad::QueryResult::GetClosestPeers(Err(e)) => {
                     if let Some(pid) = pid { st.complete(ev_tx, pid, Err(format!("l2p_kad_get_closest_peers: {}", e))); }
                 }
+                kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })) => {
+                    st.provider_acc.entry(id).or_default()
+                        .extend(providers.iter().map(|p| p.to_string()));
+                    // 查询尚未结束：保留 pending，等 FinishedWithNoAdditionalRecord 汇总
+                    if let Some(pid) = pid { st.by_query.insert(id, pid); }
+                }
+                kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. })) => {
+                    let list = st.provider_acc.remove(&id).unwrap_or_default();
+                    if let Some(pid) = pid {
+                        let arr = Value::Array(list.into_iter().map(Value::String).collect());
+                        st.complete(ev_tx, pid, Ok(Outcome::Str(arr.to_string())));
+                    }
+                }
+                kad::QueryResult::GetProviders(Err(e)) => {
+                    st.provider_acc.remove(&id);
+                    if let Some(pid) = pid { st.complete(ev_tx, pid, Err(format!("l2p_kad_get_providers: {}", e))); }
+                }
                 kad::QueryResult::StartProviding(Ok(_)) => {
                     if let Some(pid) = pid { st.complete(ev_tx, pid, Ok(Outcome::Null)); }
                 }
@@ -925,6 +990,18 @@ fn on_behaviour_event(
                     }
                 }
             }
+        }
+        BehaviourEvent::RequestResponse(request_response::Event::OutboundFailure { peer, request_id, error, .. }) => {
+            if let Some(id) = st.by_req.remove(&request_id) {
+                st.complete(ev_tx, id, Err(format!("l2p_request('{}'): {}", peer, error)));
+            }
+            st.push_event(ev_tx, json!({"type":"request_response_outbound_failure","peer_id":peer.to_string(),"request_id":format!("{:?}", request_id),"error":error.to_string()}));
+        }
+        BehaviourEvent::RequestResponse(request_response::Event::InboundFailure { peer, request_id, error, .. }) => {
+            st.push_event(ev_tx, json!({"type":"request_response_inbound_failure","peer_id":peer.to_string(),"request_id":format!("{:?}", request_id),"error":error.to_string()}));
+        }
+        BehaviourEvent::RequestResponse(request_response::Event::ResponseSent { peer, request_id, .. }) => {
+            st.push_event(ev_tx, json!({"type":"request_response_response_sent","peer_id":peer.to_string(),"request_id":format!("{:?}", request_id)}));
         }
         BehaviourEvent::Mdns(mdns::Event::Discovered(peers)) => {
             st.push_event(ev_tx, json!({
@@ -1040,6 +1117,27 @@ pub extern "C" fn l2p_key_from_bytes(key_hex: *const c_char) -> L2pResult {
                 ok_str(&hex::encode(bytes))
             }
             Err(e) => fail(LP2P_ERR, format!("l2p_key_from_bytes: {}", e)),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_key_from_seed(seed_hex: *const c_char) -> L2pResult {
+    guard("l2p_key_from_seed", || {
+        let s = match unsafe { arg_str(seed_hex) } {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let seed = match hex::decode(&s) {
+            Ok(v) => v,
+            Err(e) => return fail(LP2P_ERR, format!("l2p_key_from_seed: invalid seed hex: {}", e)),
+        };
+        if seed.len() != 32 {
+            return fail(LP2P_ERR, format!("l2p_key_from_seed: seed must be 32 bytes, got {}", seed.len()));
+        }
+        match libp2p::identity::Keypair::ed25519_from_bytes(seed) {
+            Ok(key) => ok_str(&hex::encode(key.to_protobuf_encoding().expect("ed25519 encoding"))),
+            Err(e) => fail(LP2P_ERR, format!("l2p_key_from_seed: {}", e)),
         }
     })
 }
@@ -1398,6 +1496,50 @@ pub extern "C" fn l2p_peer_info(s: *mut L2pSwarm, peer_id: *const c_char) -> L2p
         };
         send_blocking(swarm, "l2p_peer_info", LP2P_TIMEOUT_FOREVER, |id, reply| {
             Command::PeerInfo { peer, pending: Pending { id, reply } }
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// exported API: state queries
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn l2p_swarm_connected_peers(s: *mut L2pSwarm) -> L2pResult {
+    guard("l2p_swarm_connected_peers", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        send_blocking(swarm, "l2p_swarm_connected_peers", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::Query { kind: QueryKind::ConnectedPeers, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_swarm_listen_addrs(s: *mut L2pSwarm) -> L2pResult {
+    guard("l2p_swarm_listen_addrs", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        send_blocking(swarm, "l2p_swarm_listen_addrs", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::Query { kind: QueryKind::ListenAddrs, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_swarm_external_addrs(s: *mut L2pSwarm) -> L2pResult {
+    guard("l2p_swarm_external_addrs", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        send_blocking(swarm, "l2p_swarm_external_addrs", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::Query { kind: QueryKind::ExternalAddrs, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_gossipsub_peer_topics(s: *mut L2pSwarm) -> L2pResult {
+    guard("l2p_gossipsub_peer_topics", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        send_blocking(swarm, "l2p_gossipsub_peer_topics", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::Query { kind: QueryKind::GossipsubTopics, pending: Pending { id, reply } }
         })
     })
 }
@@ -1798,6 +1940,42 @@ pub extern "C" fn l2p_kad_get_closest_peers_async(s: *mut L2pSwarm, peer_id: *co
         };
         send_async(swarm, |id, reply| Command::KadClosest {
             peer,
+            pending: Pending { id, reply },
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_kad_get_providers(
+    s: *mut L2pSwarm,
+    key_hex: *const c_char,
+    timeout_ms: i64,
+) -> L2pResult {
+    guard("l2p_kad_get_providers", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let k = match arg_str(key_hex) { Ok(v) => v, Err(r) => return r };
+        let key = match hex::decode(&k) {
+            Ok(v) => v,
+            Err(e) => return fail(LP2P_ERR, format!("l2p_kad_get_providers: invalid key hex: {}", e)),
+        };
+        send_blocking(swarm, "l2p_kad_get_providers", timeout_ms, |id, reply| Command::KadGetProviders {
+            key,
+            pending: Pending { id, reply },
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_kad_get_providers_async(s: *mut L2pSwarm, key_hex: *const c_char) -> L2pResult {
+    guard("l2p_kad_get_providers_async", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let k = match arg_str(key_hex) { Ok(v) => v, Err(r) => return r };
+        let key = match hex::decode(&k) {
+            Ok(v) => v,
+            Err(e) => return fail(LP2P_ERR, format!("l2p_kad_get_providers_async: invalid key hex: {}", e)),
+        };
+        send_async(swarm, |id, reply| Command::KadGetProviders {
+            key,
             pending: Pending { id, reply },
         })
     })

@@ -5,7 +5,7 @@
 
 pkgname=libp2p-lite-rsc
 pkgver=0.57.1
-pkgrel=1
+pkgrel=2
 pkgdesc='Event-driven C API for the Rust libp2p crate without QUIC (libp2p-lite-rsc)'
 arch=('x86_64')
 url='https://github.com/libp2p/rust-libp2p'

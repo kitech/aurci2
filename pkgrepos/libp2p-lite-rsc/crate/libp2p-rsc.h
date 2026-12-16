@@ -57,6 +57,12 @@ typedef struct l2p_result {
  * data/len semantics by function:
  *
  *   l2p_key_new / l2p_key_from_bytes   canonical hex private key (NUL-term.) len=strlen+1
+ *   l2p_key_from_seed                 canonical hex private key (NUL-term.) len=strlen+1
+ *   l2p_swarm_connected_peers          JSON array of peer ids             len=strlen+1
+ *   l2p_swarm_listen_addrs             JSON array of multiaddrs           len=strlen+1
+ *   l2p_swarm_external_addrs           JSON array of multiaddrs           len=strlen+1
+ *   l2p_gossipsub_peer_topics          JSON object topic -> [peer ids]    len=strlen+1
+ *   l2p_kad_get_providers              JSON array of peer ids             len=strlen+1
  *   l2p_key_peer_id                    PeerId string (NUL-terminated)      len=strlen+1
  *   l2p_swarm_local_peer_id            PeerId string (NUL-terminated)      len=strlen+1
  *   l2p_peer_info                      identify info JSON (NUL-terminated) len=strlen+1
@@ -88,6 +94,7 @@ typedef struct l2p_result {
 
 l2p_result l2p_key_new(void);
 l2p_result l2p_key_from_bytes(const char *hex);
+l2p_result l2p_key_from_seed(const char *seed_hex);
 l2p_result l2p_key_peer_id(const char *key_hex);
 
 /* ---- swarm lifecycle ------------------------------------------------------
@@ -127,6 +134,13 @@ l2p_result l2p_identify_peer(l2p_swarm *s, const char *peer_id, int64_t timeout_
 l2p_result l2p_identify_peer_async(l2p_swarm *s, const char *peer_id);
 l2p_result l2p_peer_info(l2p_swarm *s, const char *peer_id);
 
+/* ---- state queries (immediate) ------------------------------------------- */
+
+l2p_result l2p_swarm_connected_peers(l2p_swarm *s);
+l2p_result l2p_swarm_listen_addrs(l2p_swarm *s);
+l2p_result l2p_swarm_external_addrs(l2p_swarm *s);
+l2p_result l2p_gossipsub_peer_topics(l2p_swarm *s);
+
 /* ---- gossipsub (local, immediate) ---------------------------------------- */
 
 l2p_result l2p_gossipsub_subscribe(l2p_swarm *s, const char *topic);
@@ -163,6 +177,8 @@ l2p_result l2p_kad_put_record_async(l2p_swarm *s, const char *key_hex,
                                     const unsigned char *val, size_t len);
 l2p_result l2p_kad_get_closest_peers(l2p_swarm *s, const char *peer_id, int64_t timeout_ms);
 l2p_result l2p_kad_get_closest_peers_async(l2p_swarm *s, const char *peer_id);
+l2p_result l2p_kad_get_providers(l2p_swarm *s, const char *key_hex, int64_t timeout_ms);
+l2p_result l2p_kad_get_providers_async(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_start_providing(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_stop_providing(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_set_mode(l2p_swarm *s, const char *mode); /* "server"/"client" */
