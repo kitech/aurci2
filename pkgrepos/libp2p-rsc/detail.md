@@ -70,8 +70,12 @@ data/len 语义：
 | gossipsub_peer_topics | JSON 对象 topic -> [peer id] | strlen+1 |
 | gossipsub_report_validation | "true"/"false" | strlen+1 |
 | kad_get_providers | JSON 数组（peer id 字符串） | strlen+1 |
+| stream_handler_register | handler id 十进制字符串 | strlen+1 |
+| stream_open | stream id 十进制字符串 | strlen+1 |
+| stream_read | 原始字节 | 字节数 |
 | swarm_routing_peers | JSON 数组（peer id 字符串） | strlen+1 |
 | swarm_network_info | JSON 对象（连接计数） | strlen+1 |
+| swarm_nat_status | JSON 对象（NAT/relay 状态） | strlen+1 |
 | key_peer_id / swarm_local_peer_id | PeerId 字符串 | strlen+1 |
 | peer_info | identify info JSON | strlen+1 |
 | *_async | command_id 十进制字符串 | strlen+1 |
@@ -111,7 +115,7 @@ l2p_result l2p_dial_async(l2p_swarm *s, const char *addr);
 - dial 两段式：命令回执只覆盖 `swarm.dial()` 的同步错误（地址解析/立即失败），
   终态由 connection_id 配对事件给出。
 
-## 6. v1.0 函数清单（56 个导出符号）
+## 6. v1.0 函数清单（64 个导出符号）
 
 身份密钥（6）：
 
@@ -161,7 +165,11 @@ config_json 全字段可选（未写字段按缺省）：
   "max_established_connections":256, "max_pending_incoming_per_source":8,
   "max_pending_outgoing":64, "max_established_per_peer":4,
   "max_established_incoming":128, "max_established_outgoing":128,
-  "max_memory_bytes":536870912 }
+  "max_memory_bytes":536870912,
+  "relay_max_reservations":128, "relay_max_reservations_per_peer":4,
+  "relay_reservation_duration_secs":3600, "relay_max_circuits":128,
+  "relay_max_circuits_per_peer":4, "relay_max_circuit_duration_secs":120,
+  "relay_max_circuit_bytes":131072 }
 ```
 
 传输栈：tcp（noise 或 `security:"tls"`）+quic+dns+websocket（`/ws`、`/wss`，
@@ -203,6 +211,7 @@ l2p_result l2p_swarm_external_addrs(l2p_swarm *s);    /* [multiaddr] */
 l2p_result l2p_gossipsub_peer_topics(l2p_swarm *s);   /* {topic: [peer id]} */
 l2p_result l2p_swarm_routing_peers(l2p_swarm *s);     /* kad 路由表 [peer id] */
 l2p_result l2p_swarm_network_info(l2p_swarm *s);      /* 连接计数 JSON */
+l2p_result l2p_swarm_nat_status(l2p_swarm *s);        /* NAT/relay 状态 JSON */
 ```
 
 gossipsub（3，本地即时）：
@@ -266,6 +275,28 @@ l2p_result l2p_relay_reserve(l2p_swarm *s, const char *relay_peer_id, int64_t ti
 l2p_result l2p_relay_cancel(l2p_swarm *s, const char *relay_peer_id);
 ```
 
+自定义 stream 协议（7）：
+
+```c
+typedef void (*l2p_stream_cb)(void *userdata, const char *peer_id,
+                             const char *protocol, int64_t stream_id);
+
+l2p_result l2p_stream_handler_register(l2p_swarm *s, const char *protocol,
+                                      l2p_stream_cb cb, void *userdata);
+l2p_result l2p_stream_handler_unregister(l2p_swarm *s, int64_t handler_id);
+l2p_result l2p_stream_open(l2p_swarm *s, const char *peer_id,
+                          const char *protocol, int64_t timeout_ms);
+l2p_result l2p_stream_read(l2p_swarm *s, int64_t stream_id, size_t max, int64_t timeout_ms);
+l2p_result l2p_stream_write(l2p_swarm *s, int64_t stream_id,
+                            const unsigned char *data, size_t len, int64_t timeout_ms);
+l2p_result l2p_stream_close(l2p_swarm *s, int64_t stream_id);
+l2p_result l2p_stream_reset(l2p_swarm *s, int64_t stream_id);
+```
+
+- 回调在独立分发线程执行（不是 swarm task），必须快速返回；参数字符串仅在回调期间有效。
+- 入站流同时以事件 `stream_inbound`（peer_id/protocol/stream_id）投递；不做 I/O 时可直接忽略回调（cb=NULL）。
+- 流 I/O 通过 stream_id 句柄进行，底层是每条流一个 tokio task；`reset` 等价于直接丢弃流。
+
 释放/错误（4）：`l2p_free_result`、`l2p_free_string`、`l2p_free_bytes`、
 `l2p_last_error`（void/const char*，NULL-safe）。
 
@@ -294,8 +325,12 @@ SwarmEvent 变体（已按源码核实）：
 | kad_record / kad_routing_updated / kad_query_progressed | kad::Event（OutboundQueryProgressed 按 QueryId） |
 | mdns_discovered / mdns_expired | mdns::Event::Discovered / Expired |
 | upnp_new_external_addr / upnp_gateway_not_found / upnp_non_routable_gateway | upnp::Event |
-| relay_* / dcutr_* / autonat_* | debug 透传 |
+| relay_reservation_accepted / relay_client_event | relay::client::Event |
+| relay_server_reservation_* / relay_server_circuit_* | relay::Event（server 端 12 种） |
+| autonat_status_changed / autonat_event | autonat::v1::Event（StatusChanged 结构化） |
+| dcutr_hole_punched / dcutr_hole_punch_failed | dcutr::Event（result: Ok/Err） |
 | command_result（command_id 配对，_async 命令的终态） | pending 表 |
+| stream_inbound | 自定义 stream 协议的入站流（peer_id/protocol/stream_id） |
 | overflow / other | 队列满（上限 1024，丢弃溢出事件）/ 未映射 |
 
 ## 8. 二进制数据编码约定

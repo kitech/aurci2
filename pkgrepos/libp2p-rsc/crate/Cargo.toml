@@ -18,6 +18,7 @@ libp2p = { version = "0.57", features = [
     "kad", "mdns", "relay", "dcutr", "autonat", "upnp", "memory-connection-limits",
     "tokio", "macros",
 ] }
+libp2p-stream = "0.5.0-alpha"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }

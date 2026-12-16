@@ -67,8 +67,12 @@ typedef struct l2p_result {
  *   l2p_gossipsub_peer_topics          JSON object topic -> [peer ids]    len=strlen+1
  *   l2p_gossipsub_report_validation    "true"/"false" (消息是否在缓存中)  len=strlen+1
  *   l2p_kad_get_providers              JSON array of peer ids             len=strlen+1
+ *   l2p_stream_handler_register       handler id decimal string           len=strlen+1
+ *   l2p_stream_open                   stream id decimal string            len=strlen+1
+ *   l2p_stream_read                   raw bytes                          len=bytes
  *   l2p_swarm_routing_peers            JSON array of peer ids             len=strlen+1
  *   l2p_swarm_network_info             JSON object of connection counters  len=strlen+1
+ *   l2p_swarm_nat_status              JSON object of NAT/relay state      len=strlen+1
  *   l2p_key_new_secp256k1 / _ecdsa     canonical hex private key (NUL-term.) len=strlen+1
  *   l2p_key_peer_id                    PeerId string (NUL-terminated)      len=strlen+1
  *   l2p_swarm_local_peer_id            PeerId string (NUL-terminated)      len=strlen+1
@@ -167,6 +171,7 @@ l2p_result l2p_swarm_external_addrs(l2p_swarm *s);
 l2p_result l2p_gossipsub_peer_topics(l2p_swarm *s);
 l2p_result l2p_swarm_routing_peers(l2p_swarm *s);
 l2p_result l2p_swarm_network_info(l2p_swarm *s);
+l2p_result l2p_swarm_nat_status(l2p_swarm *s);   /* {"autonat":..,"external_addrs":..,"relay_reservations":..} */
 
 /* ---- gossipsub (local, immediate) ---------------------------------------- */
 
@@ -222,6 +227,31 @@ l2p_result l2p_kad_set_mode(l2p_swarm *s, const char *mode); /* "server"/"client
 
 l2p_result l2p_relay_reserve(l2p_swarm *s, const char *relay_peer_id, int64_t timeout_ms);
 l2p_result l2p_relay_cancel(l2p_swarm *s, const char *relay_peer_id);
+
+/* ---- custom stream protocols -----------------------------------------------
+ * Inbound callback: runs on a dedicated dispatch thread, never on the swarm
+ * task. Return quickly; do I/O with l2p_stream_*(). The string arguments are
+ * only valid during the callback.
+ * Inbound streams are also delivered as
+ * {"type":"stream_inbound","peer_id":...,"protocol":...,"stream_id":N}.
+ * l2p_stream_read returns raw bytes; l2p_stream_handler_register returns the
+ * handler id and l2p_stream_open the stream id (both decimal strings).
+ */
+
+typedef void (*l2p_stream_cb)(void *userdata, const char *peer_id,
+                             const char *protocol, int64_t stream_id);
+
+l2p_result l2p_stream_handler_register(l2p_swarm *s, const char *protocol,
+                                      l2p_stream_cb cb, void *userdata);
+l2p_result l2p_stream_handler_unregister(l2p_swarm *s, int64_t handler_id);
+l2p_result l2p_stream_open(l2p_swarm *s, const char *peer_id,
+                          const char *protocol, int64_t timeout_ms);
+l2p_result l2p_stream_read(l2p_swarm *s, int64_t stream_id,
+                          size_t max, int64_t timeout_ms);
+l2p_result l2p_stream_write(l2p_swarm *s, int64_t stream_id,
+                            const unsigned char *data, size_t len, int64_t timeout_ms);
+l2p_result l2p_stream_close(l2p_swarm *s, int64_t stream_id);
+l2p_result l2p_stream_reset(l2p_swarm *s, int64_t stream_id);
 
 /* ---- freeing & errors (all NULL-safe) ------------------------------------- */
 
