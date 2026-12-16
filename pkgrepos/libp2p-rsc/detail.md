@@ -36,6 +36,8 @@ Swarm 方法、SwarmEvent 变体、DialOpts::connection_id）均已对照 0.57.1
 #define LP2P_EINVAL   -2   /* NULL handle/ptr or bad enum; errmsg NOT set */
 #define LP2P_EPANIC   -3   /* Rust panic caught at FFI boundary; errmsg set */
 #define LP2P_ETIMEOUT -4   /* blocking wait timed out; errmsg set; 结果不丢 */
+#define LP2P_ENOTSUP  -5   /* behaviour 未启用（kad/gossipsub/identify） */
+#define LP2P_ENOTCONN -6   /* peer 未连接 */
 #define LP2P_TIMEOUT_FOREVER (-1)
 ```
 
@@ -66,6 +68,7 @@ data/len 语义：
 | swarm_listen_addrs | JSON 数组（multiaddr 字符串） | strlen+1 |
 | swarm_external_addrs | JSON 数组（multiaddr 字符串） | strlen+1 |
 | gossipsub_peer_topics | JSON 对象 topic -> [peer id] | strlen+1 |
+| gossipsub_report_validation | "true"/"false" | strlen+1 |
 | kad_get_providers | JSON 数组（peer id 字符串） | strlen+1 |
 | swarm_routing_peers | JSON 数组（peer id 字符串） | strlen+1 |
 | swarm_network_info | JSON 对象（连接计数） | strlen+1 |
@@ -108,7 +111,7 @@ l2p_result l2p_dial_async(l2p_swarm *s, const char *addr);
 - dial 两段式：命令回执只覆盖 `swarm.dial()` 的同步错误（地址解析/立即失败），
   终态由 connection_id 配对事件给出。
 
-## 6. v1.0 函数清单（55 个导出符号）
+## 6. v1.0 函数清单（56 个导出符号）
 
 身份密钥（6）：
 
@@ -148,8 +151,11 @@ config_json 全字段可选（未写字段按缺省）：
   "gossipsub_mesh_n":6, "gossipsub_mesh_n_low":5, "gossipsub_mesh_n_high":12,
   "gossipsub_max_transmit_size":1048576,
   "gossipsub_validation_mode":"strict", "gossipsub_flood_publish":false,
+  "gossipsub_validate_messages":false,
   "kad_bootstrap_peers":["/ip4/1.2.3.4/tcp/4001/p2p/12D3Koo..."],
   "kad_query_timeout_secs":60, "kad_parallelism":3,
+  "identify_interval_secs":300, "identify_cache_size":100,
+  "identify_hide_listen_addrs":false, "identify_push_listen_addr_updates":true,
   "dial_concurrency_factor":8, "max_negotiating_inbound_streams":128,
   "security":"noise", "external_addresses":["/ip4/1.2.3.4/tcp/4001"],
   "max_established_connections":256, "max_pending_incoming_per_source":8,
@@ -158,8 +164,9 @@ config_json 全字段可选（未写字段按缺省）：
   "max_memory_bytes":536870912 }
 ```
 
-传输栈：tcp+noise（或 `security:"tls"`）+yamux+quic+dns（不设 transport 开关；
-websocket/webtransport 不进 v1 二进制）。`external_addresses` 等价于
+传输栈：tcp（noise 或 `security:"tls"`）+quic+dns+websocket（`/ws`、`/wss`，
+websocket 常开，不使用 ws 地址时无副作用；不设 transport 开关；
+webtransport 不进 v1 二进制）。`external_addresses` 等价于
 AddrsFactory 的静态地址注入；`max_*` 字段与 `max_memory_bytes` 对应连接/
 内存资源限制（`connection_limits` + `memory_connection_limits`）。
 `idle_connection_timeout_secs: 0` = u64::MAX。
@@ -184,7 +191,8 @@ l2p_result l2p_peer_info(l2p_swarm *s, const char *peer_id);
 - identify 无主动请求 API（连接时自动交换）：identify_peer = 缓存命中即返回，
   否则登记 pending 等下一次 identify 交换（新连接触发）。
 - identify_push 主动向该 peer 推送本端 identify 信息。
-- ping 由 behaviour 自动周期执行：l2p_ping = 等待该 peer 的下一个 RTT 样本。
+- ping 无主动请求 API（上游 ping::Behaviour 仅提供 new）：l2p_ping 等待下一个周期样本，
+  失败时错误文本取自库返回的 Failure。
 
 状态查询（4，本地即时；data 为 JSON 字符串）：
 
@@ -204,7 +212,14 @@ l2p_result l2p_gossipsub_subscribe(l2p_swarm *s, const char *topic);
 l2p_result l2p_gossipsub_unsubscribe(l2p_swarm *s, const char *topic);
 l2p_result l2p_gossipsub_publish(l2p_swarm *s, const char *topic,
                                  const unsigned char *data, size_t len);
+l2p_result l2p_gossipsub_report_validation(l2p_swarm *s, const char *message_id_hex,
+                                          const char *propagation_source,
+                                          const char *acceptance);
 ```
+
+- `gossipsub_validate_messages: true` 时消息不会自动转发/投递：应用收到
+  `gossipsub_message`（含 `message_id`）后必须调用
+  `l2p_gossipsub_report_validation(..., "accept"|"reject"|"ignore")`。
 
 request-response（3）：
 
@@ -270,6 +285,7 @@ SwarmEvent 变体（已按源码核实）：
 | dialing / new_external_addr_candidate / external_addr_confirmed / external_addr_expired / new_external_addr_of_peer | 同名变体 |
 | ping / command_result | ping::Event::Ping（peer_id+connection_id+result） |
 | identify | identify::Event::Received（info + rtt） |
+| identify_sent / identify_pushed | identify::Event::Sent / Pushed |
 | gossipsub_message / gossipsub_subscribed / gossipsub_unsubscribed / gossipsub_not_supported / gossipsub_slow_peer | gossipsub::Event |
 | request_response_inbound / request_response_outbound | request_response::Event::Message（Request/Response 分支） |
 | request_response_outbound_failure | Event::OutboundFailure（peer/request_id/error） |
@@ -346,8 +362,8 @@ upnp::tokio::Behaviour::default()                                 // tokio 专�
 - `depends=('glibc' 'gcc-libs')`（tcp/quic 栈无 openssl；websocket 才需要）。
 - `makedepends=('rust' 'cargo' 'patchelf')`；rust ≥1.88（edition 2024）。
 - license=('MIT')（libp2p 0.57.1 meta crate 仅 MIT）。
-- features：`tcp dns quic yamux noise ed25519 ecdsa secp256k1 tls ping identify
-  gossipsub cbor request-response kad mdns relay dcutr autonat upnp
+- features：`tcp dns quic websocket yamux noise ed25519 ecdsa secp256k1 tls ping
+  identify gossipsub cbor request-response kad mdns relay dcutr autonat upnp
   memory-connection-limits tokio macros`。
 - 安装：`/usr/lib/libp2p-rsc.so`、`/usr/lib/libp2p-rsn.so`、
   `/usr/include/libp2p-rsc.h`、`/usr/lib/pkgconfig/libp2p-rsc.pc`。

@@ -34,6 +34,9 @@ extern "C" {
 #define LP2P_ETIMEOUT  -4   /* blocking wait timed out; errmsg set;
                             * the result is NOT lost: it still arrives as a
                             * {"type":"command_result"} event */
+#define LP2P_ENOTSUP   -5   /* feature not enabled in this swarm (kad/gossipsub/
+                            * identify); errmsg set */
+#define LP2P_ENOTCONN  -6   /* peer not connected; errmsg set */
 
 /* l2p_* timeout_ms argument: < 0 = wait forever (LP2P_TIMEOUT_FOREVER),
  * > 0 = wait that many milliseconds; 0 is only valid for l2p_next_event
@@ -62,6 +65,7 @@ typedef struct l2p_result {
  *   l2p_swarm_listen_addrs             JSON array of multiaddrs           len=strlen+1
  *   l2p_swarm_external_addrs           JSON array of multiaddrs           len=strlen+1
  *   l2p_gossipsub_peer_topics          JSON object topic -> [peer ids]    len=strlen+1
+ *   l2p_gossipsub_report_validation    "true"/"false" (消息是否在缓存中)  len=strlen+1
  *   l2p_kad_get_providers              JSON array of peer ids             len=strlen+1
  *   l2p_swarm_routing_peers            JSON array of peer ids             len=strlen+1
  *   l2p_swarm_network_info             JSON object of connection counters  len=strlen+1
@@ -114,9 +118,11 @@ l2p_result l2p_key_peer_id(const char *key_hex);
  * "gossipsub_mesh_n":6, "gossipsub_mesh_n_low":5, "gossipsub_mesh_n_high":12,
  * "gossipsub_max_transmit_size":1048576,
  * "gossipsub_validation_mode":"strict",  /* strict|permissive|anonymous|none */
- * "gossipsub_flood_publish":false,
+ * "gossipsub_flood_publish":false, "gossipsub_validate_messages":false,
  * "kad_bootstrap_peers":["/ip4/1.2.3.4/tcp/4001/p2p/12D3Koo..."],
  * "kad_query_timeout_secs":60, "kad_parallelism":3,
+ * "identify_interval_secs":300, "identify_cache_size":100,
+ * "identify_hide_listen_addrs":false, "identify_push_listen_addr_updates":true,
  * "dial_concurrency_factor":8, "max_negotiating_inbound_streams":128,
  * "security":"noise",  /* noise|tls */
  * "external_addresses":["/ip4/1.2.3.4/tcp/4001"],
@@ -168,6 +174,9 @@ l2p_result l2p_gossipsub_subscribe(l2p_swarm *s, const char *topic);
 l2p_result l2p_gossipsub_unsubscribe(l2p_swarm *s, const char *topic);
 l2p_result l2p_gossipsub_publish(l2p_swarm *s, const char *topic,
                                  const unsigned char *data, size_t len);
+l2p_result l2p_gossipsub_report_validation(l2p_swarm *s, const char *message_id_hex,
+                                          const char *propagation_source,
+                                          const char *acceptance); /* accept|reject|ignore */
 
 /* ---- request-response ------------------------------------------------------
  * Inbound requests arrive as {"type":"request_response_inbound",

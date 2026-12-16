@@ -36,6 +36,8 @@ pub const LP2P_ERR: i64 = -1;
 pub const LP2P_EINVAL: i64 = -2;
 pub const LP2P_EPANIC: i64 = -3;
 pub const LP2P_ETIMEOUT: i64 = -4;
+pub const LP2P_ENOTSUP: i64 = -5;
+pub const LP2P_ENOTCONN: i64 = -6;
 pub const LP2P_TIMEOUT_FOREVER: i64 = -1;
 
 const EVENT_QUEUE_CAP: usize = 1024;
@@ -154,6 +156,7 @@ enum Command {
     GossipsubSubscribe { topic: String, pending: Pending },
     GossipsubUnsubscribe { topic: String, pending: Pending },
     GossipsubPublish { topic: String, data: Vec<u8>, pending: Pending },
+    GossipsubReportValidation { message_id: Vec<u8>, propagation_source: PeerId, acceptance: String, pending: Pending },
     Request { peer: PeerId, data: Vec<u8>, pending: Pending },
     Respond { channel: u64, data: Option<Vec<u8>>, pending: Pending },
     KadAddAddress { peer: PeerId, addr: String, pending: Pending },
@@ -229,7 +232,12 @@ struct Config {
     gossipsub_mesh_n_high: Option<usize>,
     gossipsub_max_transmit_size: Option<usize>,
     gossipsub_validation_mode: Option<String>,
+    gossipsub_validate_messages: Option<bool>,
     gossipsub_flood_publish: Option<bool>,
+    identify_interval_secs: Option<u64>,
+    identify_cache_size: Option<usize>,
+    identify_hide_listen_addrs: Option<bool>,
+    identify_push_listen_addr_updates: Option<bool>,
     kad_bootstrap_peers: Option<Vec<String>>,
     kad_query_timeout_secs: Option<u64>,
     kad_parallelism: Option<usize>,
@@ -288,7 +296,7 @@ fn parse_key(hex_str: &str) -> Result<libp2p::identity::Keypair, String> {
         .map_err(|e| format!("invalid key bytes: {}", e))
 }
 
-fn build_swarm(
+async fn build_swarm(
     keypair: libp2p::identity::Keypair,
     cfg: &Config,
 ) -> Result<Swarm<Behaviour>, String> {
@@ -303,6 +311,18 @@ fn build_swarm(
     if let Some(agent) = &cfg.agent_version {
         identify_cfg = identify_cfg.with_agent_version(agent.clone());
     }
+    if let Some(secs) = cfg.identify_interval_secs {
+        identify_cfg = identify_cfg.with_interval(Duration::from_secs(secs));
+    }
+    if let Some(n) = cfg.identify_cache_size {
+        identify_cfg = identify_cfg.with_cache_size(n);
+    }
+    if let Some(v) = cfg.identify_hide_listen_addrs {
+        identify_cfg = identify_cfg.with_hide_listen_addrs(v);
+    }
+    if let Some(v) = cfg.identify_push_listen_addr_updates {
+        identify_cfg = identify_cfg.with_push_listen_addr_updates(v);
+    }
 
     let gossipsub_cfg = {
         let mut b = gossipsub::ConfigBuilder::default();
@@ -314,6 +334,7 @@ fn build_swarm(
         if let Some(v) = cfg.gossipsub_mesh_n_high { b.mesh_n_high(v); }
         if let Some(v) = cfg.gossipsub_max_transmit_size { b.max_transmit_size(v); }
         if let Some(v) = cfg.gossipsub_flood_publish { b.flood_publish(v); }
+        if opt_bool(cfg.gossipsub_validate_messages, false) { b.validate_messages(); }
         match cfg.gossipsub_validation_mode.as_deref() {
             Some("strict") => { b.validation_mode(gossipsub::ValidationMode::Strict); }
             Some("permissive") => { b.validation_mode(gossipsub::ValidationMode::Permissive); }
@@ -435,6 +456,9 @@ fn build_swarm(
             .with_quic()
             .with_dns()
             .map_err(|e| format!("dns: {}", e))?;
+        let b = b.with_websocket(libp2p::tls::Config::new, yamux::Config::default)
+            .await
+            .map_err(|e| format!("websocket: {}", e))?;
         if opt_bool(cfg.enable_relay_client, false) {
             b.with_relay_client(libp2p::tls::Config::new, yamux::Config::default)
                 .map_err(|e| format!("relay client transport: {}", e))?
@@ -481,6 +505,9 @@ fn build_swarm(
             .with_quic()
             .with_dns()
             .map_err(|e| format!("dns: {}", e))?;
+        let b = b.with_websocket(noise::Config::new, yamux::Config::default)
+            .await
+            .map_err(|e| format!("websocket: {}", e))?;
         if opt_bool(cfg.enable_relay_client, false) {
             b.with_relay_client(noise::Config::new, yamux::Config::default)
                 .map_err(|e| format!("relay client transport: {}", e))?
@@ -575,7 +602,7 @@ impl TaskState {
             Ok(Outcome::Str(s)) => { payload.insert("data".into(), Value::String(s.clone())); }
             Ok(Outcome::Bytes(b)) => { payload.insert("data_base64".into(), Value::String(base64::engine::general_purpose::STANDARD.encode(b))); }
             Ok(Outcome::Null) => {}
-            Err(_) => {}
+            Err(e) => { payload.insert("error".into(), Value::String(split_err(e.clone()).1)); }
         }
         if let Some(p) = self.pending.remove(&id) {
             if let Some(tx) = p.reply {
@@ -617,10 +644,18 @@ async fn run_task(
                 match cmd {
                     None => break,
                     Some(Command::Shutdown(ack)) => { let _ = ack.send(()); break; }
-                    Some(c) => handle_command(&mut swarm, c, &mut st, &ev_tx),
+                    Some(c) => {
+                        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_command(&mut swarm, c, &mut st, &ev_tx))) {
+                            st.push_event(&ev_tx, json!({"type":"internal_error","where":"command","error":panic_msg(panic)}));
+                        }
+                    }
                 }
             }
-            ev = swarm.select_next_some() => on_event(&mut swarm, ev, &mut st, &ev_tx),
+            ev = swarm.select_next_some() => {
+                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_event(&mut swarm, ev, &mut st, &ev_tx))) {
+                    st.push_event(&ev_tx, json!({"type":"internal_error","where":"event","error":panic_msg(panic)}));
+                }
+            }
         }
     }
 }
@@ -686,7 +721,7 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
         Command::Disconnect { peer, pending } => {
             match swarm.disconnect_peer_id(peer) {
                 Ok(()) => reply_now(st, ev_tx, pending, Ok(Outcome::Null)),
-                Err(()) => reply_now(st, ev_tx, pending, Err(format!("l2p_disconnect('{}'): not connected", peer))),
+                Err(()) => reply_now(st, ev_tx, pending, Err(err_notconn(format!("l2p_disconnect('{}'): not connected", peer)))),
             }
         }
         Command::Ping { peer, pending } => {
@@ -708,7 +743,7 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
                     k.push(std::iter::once(peer));
                     reply_now(st, ev_tx, pending, Ok(Outcome::Null));
                 }
-                None => reply_now(st, ev_tx, pending, Err("identify disabled".to_string())),
+                None => reply_now(st, ev_tx, pending, Err(err_notsup("identify disabled"))),
             }
         }
         Command::PeerInfo { peer, pending } => {
@@ -719,23 +754,39 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
         }
         Command::GossipsubSubscribe { topic, pending } => {
             let t = gossipsub::IdentTopic::new(&topic);
-            match swarm.behaviour_mut().gossipsub.as_mut().ok_or_else(|| "gossipsub disabled".to_string()).and_then(|g| g.subscribe(&t).map_err(|e| e.to_string())) {
+            match swarm.behaviour_mut().gossipsub.as_mut().ok_or_else(|| err_notsup("gossipsub disabled")).and_then(|g| g.subscribe(&t).map_err(|e| e.to_string())) {
                 Ok(_) => reply_now(st, ev_tx, pending, Ok(Outcome::Null)),
                 Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_gossipsub_subscribe('{}'): {}", topic, e))),
             }
         }
         Command::GossipsubUnsubscribe { topic, pending } => {
             let t = gossipsub::IdentTopic::new(&topic);
-            match swarm.behaviour_mut().gossipsub.as_mut().ok_or_else(|| "gossipsub disabled".to_string()).map(|g| g.unsubscribe(&t)) {
+            match swarm.behaviour_mut().gossipsub.as_mut().ok_or_else(|| err_notsup("gossipsub disabled")).map(|g| g.unsubscribe(&t)) {
                 Ok(_) => reply_now(st, ev_tx, pending, Ok(Outcome::Null)),
                 Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_gossipsub_unsubscribe('{}'): {}", topic, e))),
             }
         }
         Command::GossipsubPublish { topic, data, pending } => {
             let t = gossipsub::IdentTopic::new(&topic);
-            match swarm.behaviour_mut().gossipsub.as_mut().ok_or_else(|| "gossipsub disabled".to_string()).and_then(|g| g.publish(t, data).map_err(|e| e.to_string())) {
+            match swarm.behaviour_mut().gossipsub.as_mut().ok_or_else(|| err_notsup("gossipsub disabled")).and_then(|g| g.publish(t, data).map_err(|e| e.to_string())) {
                 Ok(_) => reply_now(st, ev_tx, pending, Ok(Outcome::Null)),
                 Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_gossipsub_publish('{}'): {}", topic, e))),
+            }
+        }
+        Command::GossipsubReportValidation { message_id, propagation_source, acceptance, pending } => {
+            let acc = match acceptance.as_str() {
+                "accept" => gossipsub::MessageAcceptance::Accept,
+                "reject" => gossipsub::MessageAcceptance::Reject,
+                "ignore" => gossipsub::MessageAcceptance::Ignore,
+                other => { reply_now(st, ev_tx, pending, Err(format!("l2p_gossipsub_report_validation('{}'): invalid acceptance", other))); return; }
+            };
+            match swarm.behaviour_mut().gossipsub.as_mut() {
+                Some(g) => {
+                    let mid = gossipsub::MessageId::new(&message_id);
+                    let known = g.report_message_validation_result(&mid, &propagation_source, acc);
+                    reply_now(st, ev_tx, pending, Ok(Outcome::Str(known.to_string())))
+                }
+                None => reply_now(st, ev_tx, pending, Err(err_notsup("gossipsub disabled"))),
             }
         }
         Command::Request { peer, data, pending } => {
@@ -766,7 +817,7 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
         }
         Command::KadAddAddress { peer, addr, pending } => {
             match parse_addr(&addr) {
-                Ok(a) => match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| "kad disabled".to_string()).map(|k| k.add_address(&peer, a)) {
+                Ok(a) => match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| err_notsup("kad disabled")).map(|k| k.add_address(&peer, a)) {
                     Ok(_) => reply_now(st, ev_tx, pending, Ok(Outcome::Null)),
                     Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_kad_add_address: {}", e))),
                 },
@@ -774,32 +825,32 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
             }
         }
         Command::KadBootstrap { pending } => {
-            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| "kad disabled".to_string()).and_then(|k| k.bootstrap().map_err(|e| e.to_string())) {
+            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| err_notsup("kad disabled")).and_then(|k| k.bootstrap().map_err(|e| e.to_string())) {
                 Ok(query_id) => { st.by_query.insert(query_id, pending.id); st.pending.insert(pending.id, pending); }
                 Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_kad_bootstrap: {}", e))),
             }
         }
         Command::KadGetRecord { key, pending } => {
-            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| "kad disabled".to_string()).map(|k| k.get_record(kad::RecordKey::new(&key))) {
+            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| err_notsup("kad disabled")).map(|k| k.get_record(kad::RecordKey::new(&key))) {
                 Ok(query_id) => { st.by_query.insert(query_id, pending.id); st.pending.insert(pending.id, pending); }
                 Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_kad_get_record: {}", e))),
             }
         }
         Command::KadPutRecord { key, value, pending } => {
-            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| "kad disabled".to_string())
+            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| err_notsup("kad disabled"))
                 .and_then(|k| k.put_record(kad::Record::new(kad::RecordKey::new(&key), value), kad::Quorum::One).map_err(|e| e.to_string())) {
                 Ok(query_id) => { st.by_query.insert(query_id, pending.id); st.pending.insert(pending.id, pending); }
                 Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_kad_put_record: {}", e))),
             }
         }
         Command::KadClosest { peer, pending } => {
-            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| "kad disabled".to_string()).map(|k| k.get_closest_peers(peer)) {
+            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| err_notsup("kad disabled")).map(|k| k.get_closest_peers(peer)) {
                 Ok(query_id) => { st.by_query.insert(query_id, pending.id); st.pending.insert(pending.id, pending); }
                 Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_kad_get_closest_peers: {}", e))),
             }
         }
         Command::KadGetProviders { key, pending } => {
-            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| "kad disabled".to_string())
+            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| err_notsup("kad disabled"))
                 .map(|k| k.get_providers(kad::RecordKey::new(&key)))
             {
                 Ok(query_id) => { st.by_query.insert(query_id, pending.id); st.pending.insert(pending.id, pending); }
@@ -830,7 +881,7 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
                         }
                         Ok(Outcome::Str(serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string())))
                     }
-                    None => Err("gossipsub disabled".to_string()),
+                    None => Err(err_notsup("gossipsub disabled")),
                 },
                 QueryKind::RoutingPeers => {
                     let mut list: Vec<String> = Vec::new();
@@ -861,7 +912,7 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
             reply_now(st, ev_tx, pending, outcome);
         }
         Command::KadProvide { key, pending } => {
-            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| "kad disabled".to_string()).and_then(|k| k.start_providing(kad::RecordKey::new(&key)).map_err(|e| e.to_string())) {
+            match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| err_notsup("kad disabled")).and_then(|k| k.start_providing(kad::RecordKey::new(&key)).map_err(|e| e.to_string())) {
                 Ok(query_id) => { st.by_query.insert(query_id, pending.id); st.pending.insert(pending.id, pending); }
                 Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_kad_start_providing: {}", e))),
             }
@@ -873,7 +924,7 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
                     reply_now(st, ev_tx, pending, Ok(Outcome::Null));
                 }
                 None => reply_now(st, ev_tx, pending,
-                    Err("l2p_kad_stop_providing: kad disabled".to_string())),
+                    Err(err_notsup("l2p_kad_stop_providing: kad disabled"))),
             }
         }
         Command::KadSetMode { mode, pending } => {
@@ -884,13 +935,13 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
                     reply_now(st, ev_tx, pending, Ok(Outcome::Null));
                 }
                 None => reply_now(st, ev_tx, pending,
-                    Err("l2p_kad_set_mode: kad disabled".to_string())),
+                    Err(err_notsup("l2p_kad_set_mode: kad disabled"))),
             }
         }
         Command::KadRemoveAddress { peer, addr, pending } => {
             let res = parse_addr(&addr).and_then(|a| {
                 swarm.behaviour_mut().kad.as_mut()
-                    .ok_or_else(|| "kad disabled".to_string())
+                    .ok_or_else(|| err_notsup("kad disabled"))
                     .map(|k| k.remove_address(&peer, &a))
             });
             match res {
@@ -924,7 +975,7 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
             // disconnecting from the relay peer
             match swarm.disconnect_peer_id(relay_peer) {
                 Ok(()) => reply_now(st, ev_tx, pending, Ok(Outcome::Null)),
-                Err(()) => reply_now(st, ev_tx, pending, Err(format!("l2p_relay_cancel('{}'): not connected", relay_peer))),
+                Err(()) => reply_now(st, ev_tx, pending, Err(err_notconn(format!("l2p_relay_cancel('{}'): not connected", relay_peer)))),
             }
         }
         Command::Shutdown(_) => unreachable!(),
@@ -957,7 +1008,10 @@ fn on_event(
             st.push_event(ev_tx, json!({"type":"listener_error","error": error.to_string(),"listener_id": format!("{:?}", listener_id)}));
         }
         SwarmEvent::ListenerClosed { listener_id, reason, .. } => {
-            st.push_event(ev_tx, json!({"type":"listener_closed","listener_id": format!("{:?}", listener_id),"reason": reason.map(|_| "closed".to_string()).unwrap_or_default()}));
+            if let Some(id) = st.by_listener.remove(&listener_id) {
+                st.complete(ev_tx, id, Err(format!("l2p_listen: listener closed: {:?}", reason)));
+            }
+            st.push_event(ev_tx, json!({"type":"listener_closed","listener_id": format!("{:?}", listener_id),"reason": reason.map(|e| e.to_string()).unwrap_or_default()}));
         }
         SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
             if let Some(id) = st.by_conn.remove(&connection_id) {
@@ -1028,14 +1082,15 @@ fn on_behaviour_event(
     match be {
         BehaviourEvent::Ping(ev) => {
             let peer_id = ev.peer;
-            let (ok, rtt_ms) = match ev.result {
-                Ok(d) => (true, Some(d.as_secs_f64() * 1000.0)),
-                Err(e) => (false, None),
+            let (rtt_ms, err) = match ev.result {
+                Ok(d) => (Some(d.as_secs_f64() * 1000.0), None),
+                Err(e) => (None, Some(e.to_string())),
             };
             if let Some(id) = st.ping_waiters.remove(&peer_id) {
-                let outcome = match (ok, rtt_ms) {
-                    (true, Some(ms)) => Ok(Outcome::Str(format!("{:.3}", ms))),
-                    _ => Err(format!("l2p_ping('{}'): ping failed", peer_id)),
+                let outcome = match (rtt_ms, &err) {
+                    (Some(ms), _) => Ok(Outcome::Str(format!("{:.3}", ms))),
+                    (None, Some(e)) => Err(format!("l2p_ping('{}'): {}", peer_id, e)),
+                    (None, None) => Err(format!("l2p_ping('{}'): ping failed", peer_id)),
                 };
                 st.complete(ev_tx, id, outcome);
             }
@@ -1043,7 +1098,7 @@ fn on_behaviour_event(
             ev.insert("type".into(), Value::String("ping".into()));
             ev.insert("peer_id".into(), Value::String(peer_id.to_string()));
             if let Some(ms) = rtt_ms { ev.insert("rtt_ms".into(), json!(ms)); }
-            else { ev.insert("error".into(), json!("ping failed")); }
+            else { ev.insert("error".into(), json!(err.unwrap_or_else(|| "ping failed".to_string()))); }
             st.push_event(ev_tx, Value::Object(ev));
         }
         BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
@@ -1058,6 +1113,12 @@ fn on_behaviour_event(
             if let Value::Object(m) = v { for (k, val) in m { ev.insert(k, val); } }
             st.push_event(ev_tx, Value::Object(ev));
         }
+        BehaviourEvent::Identify(identify::Event::Sent { peer_id, .. }) => {
+            st.push_event(ev_tx, json!({"type":"identify_sent","peer_id": peer_id.to_string()}));
+        }
+        BehaviourEvent::Identify(identify::Event::Pushed { peer_id, info, .. }) => {
+            st.push_event(ev_tx, json!({"type":"identify_pushed","peer_id": peer_id.to_string(),"info": info_json(&info)}));
+        }
         BehaviourEvent::Identify(identify::Event::Error { peer_id, error, .. }) => {
             if let Some(id) = st.ident_waiters.remove(&peer_id) {
                 st.complete(ev_tx, id, Err(format!("l2p_identify_peer('{}'): {}", peer_id, error)));
@@ -1068,6 +1129,7 @@ fn on_behaviour_event(
             st.push_event(ev_tx, json!({
                 "type":"gossipsub_message",
                 "topic": message.topic.to_string(),
+                "message_id": hex::encode(&message.id.0),
                 "source": message.source.map(|p| p.to_string()).unwrap_or_default(),
                 "propagation_source": propagation_source.to_string(),
                 "sequence_number": message.sequence_number,
@@ -1229,12 +1291,39 @@ fn on_behaviour_event(
 // FFI plumbing
 // ---------------------------------------------------------------------------
 
+const ERR_NOTSUP: &str = "ENOTSUP: ";
+const ERR_NOTCONN: &str = "ENOTCONN: ";
+
+fn err_notsup(msg: impl Into<String>) -> String { format!("{}{}", ERR_NOTSUP, msg.into()) }
+fn err_notconn(msg: impl Into<String>) -> String { format!("{}{}", ERR_NOTCONN, msg.into()) }
+
+/// (code, message)：内部错误前缀 -> 对外错误码。
+fn split_err(msg: String) -> (i64, String) {
+    if let Some(rest) = msg.strip_prefix(ERR_NOTSUP) {
+        (LP2P_ENOTSUP, rest.to_string())
+    } else if let Some(rest) = msg.strip_prefix(ERR_NOTCONN) {
+        (LP2P_ENOTCONN, rest.to_string())
+    } else {
+        (LP2P_ERR, msg)
+    }
+}
+
+fn panic_msg(p: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 fn outcome_to_l2p(outcome: Result<Outcome, String>) -> L2pResult {
     match outcome {
         Ok(Outcome::Null) => ok_null(),
         Ok(Outcome::Str(s)) => ok_str(&s),
         Ok(Outcome::Bytes(b)) => ok_bytes(b),
-        Err(msg) => fail(LP2P_ERR, msg),
+        Err(msg) => { let (code, text) = split_err(msg); fail(code, text) }
     }
 }
 
@@ -1396,7 +1485,7 @@ pub extern "C" fn l2p_swarm_new(
             }
         };
         let listen_addrs = cfg.listen.clone().unwrap_or_default();
-        let mut swarm = match build_swarm(keypair.clone(), &cfg) {
+        let mut swarm = match RT.handle().block_on(build_swarm(keypair.clone(), &cfg)) {
             Ok(s) => s,
             Err(e) => return fail(LP2P_ERR, format!("l2p_swarm_new: {}", e)),
         };
@@ -1858,6 +1947,32 @@ pub extern "C" fn l2p_gossipsub_publish(
                 data: payload,
                 pending: Pending { id, reply },
             }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_gossipsub_report_validation(
+    s: *mut L2pSwarm,
+    message_id_hex: *const c_char,
+    propagation_source: *const c_char,
+    acceptance: *const c_char,
+) -> L2pResult {
+    guard("l2p_gossipsub_report_validation", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let mh = match arg_str(message_id_hex) { Ok(v) => v, Err(r) => return r };
+        let ps = match arg_str(propagation_source) { Ok(v) => v, Err(r) => return r };
+        let acc = match arg_str(acceptance) { Ok(v) => v, Err(r) => return r };
+        let message_id = match hex::decode(&mh) {
+            Ok(v) => v,
+            Err(e) => return fail(LP2P_ERR, format!("l2p_gossipsub_report_validation: invalid message id hex: {}", e)),
+        };
+        let propagation_source = match parse_peer(&ps) {
+            Ok(v) => v,
+            Err(e) => return fail(LP2P_ERR, format!("l2p_gossipsub_report_validation: {}", e)),
+        };
+        send_blocking(swarm, "l2p_gossipsub_report_validation", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::GossipsubReportValidation { message_id, propagation_source, acceptance: acc, pending: Pending { id, reply } }
         })
     })
 }
