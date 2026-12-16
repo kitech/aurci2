@@ -11,7 +11,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
@@ -45,11 +45,118 @@ pub const LP2P_TIMEOUT_FOREVER: i64 = -1;
 /// swarm task); return quickly and do I/O via l2p_stream_*().
 pub type L2pStreamCb = extern "C" fn(*mut c_void, *const c_char, *const c_char, i64);
 
+/// GossipSub message validator. Runs on the swarm task thread: it must return
+/// quickly and must not call back into this library.
+/// Return 1 = accept, 0 = reject, anything else = ignore.
+pub type L2pValidatorCb = extern "C" fn(*mut c_void, *const c_char, *const c_char, *const u8, usize) -> i32;
+
+struct ValidatorEntry {
+    cb: L2pValidatorCb,
+    userdata: usize,
+}
+
+/// Connection gater callback. Runs on the swarm task thread: return quickly
+/// and do not call back into this library. Return 0 to deny, anything else to
+/// accept.
+pub type L2pGateCb = extern "C" fn(*mut c_void, *const c_char) -> i32;
+
+struct GateEntry {
+    cb: L2pGateCb,
+    userdata: usize,
+}
+
+struct GateBehaviour {
+    gate: Arc<Mutex<Option<GateEntry>>>,
+}
+
+impl NetworkBehaviour for GateBehaviour {
+    type ConnectionHandler = libp2p::swarm::dummy::ConnectionHandler;
+    type ToSwarm = std::convert::Infallible;
+
+    fn handle_pending_inbound_connection(
+        &mut self,
+        _connection_id: libp2p::swarm::ConnectionId,
+        _local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<(), libp2p::swarm::ConnectionDenied> {
+        let verdict = {
+            let g = self.gate.lock().expect("l2p: gate lock");
+            match g.as_ref() {
+                Some(entry) => {
+                    let addr = cstring_lossy(&remote_addr.to_string());
+                    Some(catch_unwind(AssertUnwindSafe(|| {
+                        (entry.cb)(entry.userdata as *mut c_void, addr.as_ptr())
+                    })).unwrap_or(-1))
+                }
+                None => None,
+            }
+        };
+        match verdict {
+            Some(0) => Err(libp2p::swarm::ConnectionDenied::new(format!(
+                "denied by connection gater: {}", remote_addr
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        _connection_id: libp2p::swarm::ConnectionId,
+        _peer: PeerId,
+        _local_addr: &Multiaddr,
+        _remote_addr: &Multiaddr,
+    ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
+        Ok(libp2p::swarm::dummy::ConnectionHandler)
+    }
+
+    fn handle_pending_outbound_connection(
+        &mut self,
+        _connection_id: libp2p::swarm::ConnectionId,
+        _maybe_peer: Option<PeerId>,
+        _addresses: &[Multiaddr],
+        _effective_role: libp2p::core::Endpoint,
+    ) -> Result<Vec<Multiaddr>, libp2p::swarm::ConnectionDenied> {
+        Ok(Vec::new())
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        _connection_id: libp2p::swarm::ConnectionId,
+        _peer: PeerId,
+        _addr: &Multiaddr,
+        _role_override: libp2p::core::Endpoint,
+    ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
+        Ok(libp2p::swarm::dummy::ConnectionHandler)
+    }
+
+    fn on_swarm_event(&mut self, _event: libp2p::swarm::FromSwarm) {}
+
+    fn on_connection_handler_event(
+        &mut self,
+        _peer_id: PeerId,
+        _connection_id: libp2p::swarm::ConnectionId,
+        _event: libp2p::swarm::THandlerOutEvent<Self>,
+    ) {}
+
+    fn poll(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<libp2p::swarm::ToSwarm<Self::ToSwarm, libp2p::swarm::THandlerInEvent<Self>>> {
+        std::task::Poll::Pending
+    }
+}
+
 const EVENT_QUEUE_CAP: usize = 1024;
 
-static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Runtime::new().expect("l2p: failed to create tokio runtime")
-});
+fn make_runtime(cfg: &Config) -> Result<tokio::runtime::Runtime, String> {
+    let mut b = tokio::runtime::Builder::new_multi_thread();
+    if let Some(n) = cfg.runtime_worker_threads {
+        b.worker_threads(n);
+    }
+    b.enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {}", e))
+}
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -86,8 +193,9 @@ fn ok_null() -> L2pResult {
 
 fn ok_str(s: &str) -> L2pResult {
     set_last_error(None);
-    let len = s.len() + 1;
-    let data = Box::into_raw((format!("{s}\0")).into_boxed_str()) as *mut c_char as *mut c_void;
+    let cs = cstring_lossy(s);
+    let len = cs.as_bytes_with_nul().len();
+    let data = cs.into_raw() as *mut c_void;
     L2pResult { code: LP2P_OK, errmsg: ptr::null_mut(), data, len }
 }
 
@@ -172,6 +280,15 @@ enum Command {
     KadGetProviders { key: Vec<u8>, pending: Pending },
     KadRemoveAddress { peer: PeerId, addr: String, pending: Pending },
     IdentifyPush { peer: PeerId, pending: Pending },
+    IsConnected { peer: PeerId, pending: Pending },
+    AddPeerAddress { peer: PeerId, addr: String, pending: Pending },
+    DialPeer { peer: PeerId, pending: Pending },
+    GossipsubMeshPeers { topic: String, pending: Pending },
+    GossipsubPeerProtocols { pending: Pending },
+    GossipsubBlacklist { peer: PeerId, pending: Pending },
+    GossipsubAddExplicit { peer: PeerId, pending: Pending },
+    GossipsubRemoveExplicit { peer: PeerId, pending: Pending },
+    PeerstorePeer { peer: PeerId, pending: Pending },
     KadProvide { key: Vec<u8>, pending: Pending },
     KadUnprovide { key: Vec<u8>, pending: Pending },
     KadSetMode { mode: String, pending: Pending },
@@ -189,6 +306,7 @@ enum QueryKind {
     RoutingPeers,
     NetworkInfo,
     NatStatus,
+    KadStoreRecords,
 }
 
 // ---------------------------------------------------------------------------
@@ -225,16 +343,17 @@ struct StreamBroker {
     service_tx: mpsc::UnboundedSender<ServiceCmd>,
     handlers: Mutex<HashMap<i64, HandlerEntry>>,
     streams: Mutex<HashMap<i64, mpsc::Sender<StreamOp>>>,
-    cb_tx: std::sync::mpsc::Sender<CallbackJob>,
+    cb_tx: Mutex<std::sync::mpsc::Sender<CallbackJob>>,
     ev_tx: Mutex<Option<std::sync::mpsc::SyncSender<String>>>,
     next_stream: AtomicU64,
     next_handler: AtomicU64,
+    rt: Arc<tokio::runtime::Runtime>,
 }
 
 impl StreamBroker {
-    fn new(control: stream::Control) -> Arc<Self> {
+    fn new(control: stream::Control, rt: Arc<tokio::runtime::Runtime>) -> Arc<Self> {
         let (service_tx, service_rx) = mpsc::unbounded_channel::<ServiceCmd>();
-        RT.spawn(stream_service(control, service_rx));
+        rt.spawn(stream_service(control, service_rx));
         let (cb_tx, cb_rx) = std::sync::mpsc::channel::<CallbackJob>();
         std::thread::Builder::new()
             .name("l2p-stream-cb".into())
@@ -251,10 +370,11 @@ impl StreamBroker {
             service_tx,
             handlers: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
-            cb_tx,
+            cb_tx: Mutex::new(cb_tx),
             ev_tx: Mutex::new(None),
             next_stream: AtomicU64::new(1),
             next_handler: AtomicU64::new(1),
+            rt,
         })
     }
 
@@ -272,7 +392,7 @@ impl StreamBroker {
         let (tx, rx) = oneshot::channel();
         self.service_tx.send(ServiceCmd::Accept { protocol, reply: tx })
             .map_err(|_| "stream service terminated".to_string())?;
-        RT.handle().block_on(rx).map_err(|_| "stream service terminated".to_string())?
+        self.rt.handle().block_on(rx).map_err(|_| "stream service terminated".to_string())?
     }
 }
 
@@ -328,13 +448,13 @@ async fn stream_acceptor(broker: Arc<StreamBroker>, handler_id: i64, mut incomin
         let stream_id = broker.next_stream.fetch_add(1, Ordering::Relaxed) as i64;
         let (op_tx, op_rx) = mpsc::channel::<StreamOp>(8);
         broker.streams.lock().expect("l2p: broker lock").insert(stream_id, op_tx);
-        RT.spawn(stream_task(s, op_rx));
+        broker.rt.spawn(stream_task(s, op_rx));
         broker.push_event(json!({
             "type": "stream_inbound", "peer_id": peer.to_string(),
             "protocol": protocol, "stream_id": stream_id,
         }));
         if let Some(cb) = cb {
-            let _ = broker.cb_tx.send(CallbackJob {
+            let _ = broker.cb_tx.lock().expect("l2p: broker lock").send(CallbackJob {
                 cb,
                 userdata,
                 peer: cstring_lossy(&peer.to_string()),
@@ -351,6 +471,10 @@ pub struct L2pSwarm {
     next_id: AtomicU64,
     local_peer_id: String,
     broker: Arc<StreamBroker>,
+    validator: Arc<Mutex<Option<ValidatorEntry>>>,
+    rt: Arc<tokio::runtime::Runtime>,
+    gate: Arc<Mutex<Option<GateEntry>>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 fn addr_with_peer(addr: &Multiaddr) -> Option<PeerId> {
@@ -379,6 +503,21 @@ struct Config {
     enable_gossipsub: Option<bool>,
     enable_request_response: Option<bool>,
     request_response_protocol: Option<String>,
+    request_response_protocols: Option<Vec<String>>,
+    rr_request_timeout_secs: Option<u64>,
+    rr_max_concurrent_streams: Option<usize>,
+    tcp_ttl: Option<u32>,
+    tcp_nodelay: Option<bool>,
+    yamux_max_num_streams: Option<usize>,
+    mdns_ttl_secs: Option<u64>,
+    mdns_query_interval_secs: Option<u64>,
+    mdns_enable_ipv6: Option<bool>,
+    autonat_timeout_secs: Option<u64>,
+    autonat_boot_delay_secs: Option<u64>,
+    autonat_refresh_interval_secs: Option<u64>,
+    autonat_retry_interval_secs: Option<u64>,
+    autonat_use_connected: Option<bool>,
+    autonat_confidence_max: Option<usize>,
     enable_relay_client: Option<bool>,
     enable_relay_server: Option<bool>,
     enable_dcutr: Option<bool>,
@@ -420,6 +559,7 @@ struct Config {
     relay_max_circuits_per_peer: Option<usize>,
     relay_max_circuit_duration_secs: Option<u64>,
     relay_max_circuit_bytes: Option<u64>,
+    runtime_worker_threads: Option<usize>,
 }
 
 fn opt_bool(v: Option<bool>, default: bool) -> bool {
@@ -447,6 +587,7 @@ struct Behaviour {
     limits: libp2p::connection_limits::ConnectionLimits,
     mem_limits: Toggle<libp2p::memory_connection_limits::Behaviour>,
     stream: stream::Behaviour,
+    gate: GateBehaviour,
 }
 
 fn parse_addr(s: &str) -> Result<Multiaddr, String> {
@@ -457,6 +598,12 @@ fn parse_addr(s: &str) -> Result<Multiaddr, String> {
 fn parse_peer(s: &str) -> Result<PeerId, String> {
     s.parse::<PeerId>()
         .map_err(|e| format!("invalid peer id '{}': {}", s, e))
+}
+
+fn yamux_config(max_streams: Option<usize>) -> yamux::Config {
+    let mut c = yamux::Config::default();
+    if let Some(n) = max_streams { c.set_max_num_streams(n); }
+    c
 }
 
 fn parse_key(hex_str: &str) -> Result<libp2p::identity::Keypair, String> {
@@ -529,24 +676,34 @@ async fn build_swarm(
 
     let rr_codec = request_response::cbor::codec::Codec::<Vec<u8>, Vec<u8>>::default();
     let request_response = if opt_bool(cfg.enable_request_response, false) {
-        let rr_proto = StreamProtocol::try_from_owned(
-            cfg.request_response_protocol
-                .clone()
-                .unwrap_or_else(|| "/l2p/req/1".to_string()),
-        )
-        .map_err(|e| format!("invalid request-response protocol: {}", e))?;
+        let mut protos: Vec<String> = cfg.request_response_protocols.clone().unwrap_or_default();
+        if let Some(p) = &cfg.request_response_protocol { protos.push(p.clone()); }
+        if protos.is_empty() { protos.push("/l2p/req/1".to_string()); }
+        let mut entries = Vec::new();
+        for p in protos {
+            let proto = StreamProtocol::try_from_owned(p)
+                .map_err(|e| format!("invalid request-response protocol: {}", e))?;
+            entries.push((proto, request_response::ProtocolSupport::Full));
+        }
+        let mut rr_cfg = request_response::Config::default();
+        if let Some(secs) = cfg.rr_request_timeout_secs { rr_cfg = rr_cfg.with_request_timeout(Duration::from_secs(secs)); }
+        if let Some(n) = cfg.rr_max_concurrent_streams { rr_cfg = rr_cfg.with_max_concurrent_streams(n); }
         Some(request_response::Behaviour::with_codec(
             rr_codec,
-            std::iter::once((rr_proto, request_response::ProtocolSupport::Full)),
-            request_response::Config::default(),
+            entries,
+            rr_cfg,
         ))
     } else {
         None
     };
 
     let mdns_b = if opt_bool(cfg.enable_mdns, false) {
+        let mut mc = mdns::Config::default();
+        if let Some(v) = cfg.mdns_ttl_secs { mc.ttl = Duration::from_secs(v); }
+        if let Some(v) = cfg.mdns_query_interval_secs { mc.query_interval = Duration::from_secs(v); }
+        if let Some(v) = cfg.mdns_enable_ipv6 { mc.enable_ipv6 = v; }
         Some(
-            mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer_id)
+            mdns::tokio::Behaviour::new(mc, local_peer_id)
                 .map_err(|e| format!("mdns init: {}", e))?,
         )
     } else {
@@ -600,7 +757,14 @@ async fn build_swarm(
             opt_bool(cfg.enable_dcutr, true).then(|| dcutr::Behaviour::new(local_peer_id)),
         ),
         autonat: Toggle::from(opt_bool(cfg.enable_autonat, true).then(|| {
-            autonat::v1::Behaviour::new(local_peer_id, autonat::v1::Config::default())
+            let mut ac = autonat::v1::Config::default();
+            if let Some(v) = cfg.autonat_timeout_secs { ac.timeout = Duration::from_secs(v); }
+            if let Some(v) = cfg.autonat_boot_delay_secs { ac.boot_delay = Duration::from_secs(v); }
+            if let Some(v) = cfg.autonat_refresh_interval_secs { ac.refresh_interval = Duration::from_secs(v); }
+            if let Some(v) = cfg.autonat_retry_interval_secs { ac.retry_interval = Duration::from_secs(v); }
+            if let Some(v) = cfg.autonat_use_connected { ac.use_connected = v; }
+            if let Some(v) = cfg.autonat_confidence_max { ac.confidence_max = v; }
+            autonat::v1::Behaviour::new(local_peer_id, ac)
         })),
         upnp: Toggle::from(opt_bool(cfg.enable_upnp, true).then(upnp::tokio::Behaviour::default)),
         limits: {
@@ -615,6 +779,7 @@ async fn build_swarm(
         },
         mem_limits: Toggle::from(cfg.max_memory_bytes.map(libp2p::memory_connection_limits::Behaviour::with_max_bytes)),
         stream: stream::Behaviour::new(),
+        gate: GateBehaviour { gate: Arc::new(Mutex::new(None)) },
     };
 
     let idle_secs = cfg.idle_connection_timeout_secs.unwrap_or(0);
@@ -628,19 +793,24 @@ async fn build_swarm(
         let b = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
             .with_tcp(
-                tcp::Config::default(),
+                {
+                    let mut c = tcp::Config::default();
+                    if let Some(v) = cfg.tcp_ttl { c = c.ttl(v); }
+                    if let Some(v) = cfg.tcp_nodelay { c = c.nodelay(v); }
+                    c
+                },
                 libp2p::tls::Config::new,
-                yamux::Config::default,
+                || yamux_config(cfg.yamux_max_num_streams),
             )
             .map_err(|e| format!("tcp transport: {}", e))?
             .with_quic()
             .with_dns()
             .map_err(|e| format!("dns: {}", e))?;
-        let b = b.with_websocket(libp2p::tls::Config::new, yamux::Config::default)
+        let b = b.with_websocket(libp2p::tls::Config::new, || yamux_config(cfg.yamux_max_num_streams))
             .await
             .map_err(|e| format!("websocket: {}", e))?;
         if opt_bool(cfg.enable_relay_client, false) {
-            b.with_relay_client(libp2p::tls::Config::new, yamux::Config::default)
+            b.with_relay_client(libp2p::tls::Config::new, || yamux_config(cfg.yamux_max_num_streams))
                 .map_err(|e| format!("relay client transport: {}", e))?
                 .with_behaviour(|_, relay| Behaviour {
                     relay_client: Toggle::from(Some(relay)),
@@ -677,19 +847,24 @@ async fn build_swarm(
         let b = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
             .with_tcp(
-                tcp::Config::default(),
+                {
+                    let mut c = tcp::Config::default();
+                    if let Some(v) = cfg.tcp_ttl { c = c.ttl(v); }
+                    if let Some(v) = cfg.tcp_nodelay { c = c.nodelay(v); }
+                    c
+                },
                 noise::Config::new,
-                yamux::Config::default,
+                || yamux_config(cfg.yamux_max_num_streams),
             )
             .map_err(|e| format!("tcp transport: {}", e))?
             .with_quic()
             .with_dns()
             .map_err(|e| format!("dns: {}", e))?;
-        let b = b.with_websocket(noise::Config::new, yamux::Config::default)
+        let b = b.with_websocket(noise::Config::new, || yamux_config(cfg.yamux_max_num_streams))
             .await
             .map_err(|e| format!("websocket: {}", e))?;
         if opt_bool(cfg.enable_relay_client, false) {
-            b.with_relay_client(noise::Config::new, yamux::Config::default)
+            b.with_relay_client(noise::Config::new, || yamux_config(cfg.yamux_max_num_streams))
                 .map_err(|e| format!("relay client transport: {}", e))?
                 .with_behaviour(|_, relay| Behaviour {
                     relay_client: Toggle::from(Some(relay)),
@@ -766,6 +941,8 @@ struct TaskState {
     listeners: HashMap<String, ListenerId>,
     nat_status: String,
     relay_reservations: Vec<String>,
+    rtt: HashMap<PeerId, f64>,
+    validator: Arc<Mutex<Option<ValidatorEntry>>>,
 }
 
 impl TaskState {
@@ -804,6 +981,7 @@ async fn run_task(
     mut swarm: Swarm<Behaviour>,
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
     ev_tx: std::sync::mpsc::SyncSender<String>,
+    validator: Arc<Mutex<Option<ValidatorEntry>>>,
 ) {
     let mut st = TaskState {
         pending: HashMap::new(),
@@ -821,6 +999,8 @@ async fn run_task(
         listeners: HashMap::new(),
         nat_status: "unknown".to_string(),
         relay_reservations: Vec::new(),
+        rtt: HashMap::new(),
+        validator,
     };
     loop {
         tokio::select! {
@@ -909,12 +1089,19 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
             }
         }
         Command::Ping { peer, pending } => {
-            st.ping_waiters.insert(peer, pending.id);
-            st.pending.insert(pending.id, pending);
+            if st.ping_waiters.contains_key(&peer) {
+                reply_now(st, ev_tx, pending, Err(format!("l2p_ping('{}'): another ping is already waiting", peer)));
+            } else {
+                st.ping_waiters.insert(peer, pending.id);
+                st.pending.insert(pending.id, pending);
+            }
         }
         Command::Identify { peer, pending } => {
             match st.ident_cache.get(&peer) {
                 Some(info) => reply_now(st, ev_tx, pending, Ok(Outcome::Str(info.to_string()))),
+                None if st.ident_waiters.contains_key(&peer) => {
+                    reply_now(st, ev_tx, pending, Err(format!("l2p_identify_peer('{}'): another identify is already waiting", peer)))
+                }
                 None => {
                     st.ident_waiters.insert(peer, pending.id);
                     st.pending.insert(pending.id, pending);
@@ -1100,8 +1287,92 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
                         "relay_reservations": st.relay_reservations,
                     }).to_string()))
                 }
+                QueryKind::KadStoreRecords => match swarm.behaviour_mut().kad.as_mut() {
+                    Some(k) => {
+                        let records: Vec<Value> = k.store_mut().records().map(|r| json!({
+                            "key_hex": hex::encode(r.key.as_ref()),
+                            "value_base64": base64::engine::general_purpose::STANDARD.encode(&r.value),
+                            "publisher": r.publisher.map(|p| p.to_string()).unwrap_or_default(),
+                        })).collect();
+                        Ok(Outcome::Str(Value::Array(records).to_string()))
+                    }
+                    None => Err(err_notsup("kad disabled")),
+                },
             };
             reply_now(st, ev_tx, pending, outcome);
+        }
+        Command::IsConnected { peer, pending } => {
+            reply_now(st, ev_tx, pending, Ok(Outcome::Str(swarm.is_connected(&peer).to_string())));
+        }
+        Command::AddPeerAddress { peer, addr, pending } => {
+            match parse_addr(&addr) {
+                Ok(a) => { swarm.add_peer_address(peer, a); reply_now(st, ev_tx, pending, Ok(Outcome::Null)); }
+                Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_swarm_add_peer_address: {}", e))),
+            }
+        }
+        Command::DialPeer { peer, pending } => {
+            let opts = DialOpts::peer_id(peer).build();
+            let conn_id = opts.connection_id();
+            match swarm.dial(opts) {
+                Ok(()) => { st.by_conn.insert(conn_id, pending.id); st.pending.insert(pending.id, pending); }
+                Err(e) => reply_now(st, ev_tx, pending, Err(format!("l2p_swarm_dial_peer('{}'): {}", peer, e))),
+            }
+        }
+        Command::GossipsubMeshPeers { topic, pending } => {
+            match swarm.behaviour_mut().gossipsub.as_mut() {
+                Some(g) => {
+                    let th = gossipsub::IdentTopic::new(&topic).hash();
+                    let list: Vec<String> = g.mesh_peers(&th).map(|p| p.to_string()).collect();
+                    reply_now(st, ev_tx, pending, Ok(Outcome::Str(Value::Array(list.into_iter().map(Value::String).collect()).to_string())));
+                }
+                None => reply_now(st, ev_tx, pending, Err(err_notsup("gossipsub disabled"))),
+            }
+        }
+        Command::GossipsubPeerProtocols { pending } => {
+            match swarm.behaviour_mut().gossipsub.as_mut() {
+                Some(g) => {
+                    let obj: serde_json::Map<String, Value> = g.peer_protocol()
+                        .map(|(p, k)| (p.to_string(), Value::String(format!("{:?}", k)))).collect();
+                    reply_now(st, ev_tx, pending, Ok(Outcome::Str(Value::Object(obj).to_string())));
+                }
+                None => reply_now(st, ev_tx, pending, Err(err_notsup("gossipsub disabled"))),
+            }
+        }
+        Command::GossipsubBlacklist { peer, pending } => {
+            match swarm.behaviour_mut().gossipsub.as_mut() {
+                Some(g) => { g.blacklist_peer(&peer); reply_now(st, ev_tx, pending, Ok(Outcome::Null)); }
+                None => reply_now(st, ev_tx, pending, Err(err_notsup("gossipsub disabled"))),
+            }
+        }
+        Command::GossipsubAddExplicit { peer, pending } => {
+            match swarm.behaviour_mut().gossipsub.as_mut() {
+                Some(g) => { g.add_explicit_peer(&peer); reply_now(st, ev_tx, pending, Ok(Outcome::Null)); }
+                None => reply_now(st, ev_tx, pending, Err(err_notsup("gossipsub disabled"))),
+            }
+        }
+        Command::GossipsubRemoveExplicit { peer, pending } => {
+            match swarm.behaviour_mut().gossipsub.as_mut() {
+                Some(g) => { g.remove_explicit_peer(&peer); reply_now(st, ev_tx, pending, Ok(Outcome::Null)); }
+                None => reply_now(st, ev_tx, pending, Err(err_notsup("gossipsub disabled"))),
+            }
+        }
+        Command::PeerstorePeer { peer, pending } => {
+            let identify = st.ident_cache.get(&peer).cloned();
+            let rtt = st.rtt.get(&peer).copied();
+            let connected = swarm.is_connected(&peer);
+            let addrs: Vec<String> = identify.as_ref()
+                .and_then(|v| v.get("listen_addrs"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let out = json!({
+                "peer_id": peer.to_string(),
+                "connected": connected,
+                "rtt_ms": rtt,
+                "addrs": addrs,
+                "identify": identify,
+            });
+            reply_now(st, ev_tx, pending, Ok(Outcome::Str(out.to_string())));
         }
         Command::KadProvide { key, pending } => {
             match swarm.behaviour_mut().kad.as_mut().ok_or_else(|| err_notsup("kad disabled")).and_then(|k| k.start_providing(kad::RecordKey::new(&key)).map_err(|e| e.to_string())) {
@@ -1143,6 +1414,10 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
             }
         }
         Command::RelayReserve { relay_peer, pending } => {
+            if st.relay_waiters.contains_key(&relay_peer) {
+                reply_now(st, ev_tx, pending, Err(format!("l2p_relay_reserve('{}'): another reservation is already waiting", relay_peer)));
+                return;
+            }
             // dial the relay's circuit address; reservation completes via
             // relay client event ReservationReqAccepted
             let addr_str = format!("/p2p-circuit/p2p/{}", relay_peer);
@@ -1207,7 +1482,10 @@ fn on_event(
         }
         SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
             if let Some(id) = st.by_conn.remove(&connection_id) {
-                st.complete(ev_tx, id, Ok(Outcome::Null));
+                // relay 预留由 relay 事件完成，而不是拨号成功
+                if !st.relay_waiters.values().any(|v| *v == id) {
+                    st.complete(ev_tx, id, Ok(Outcome::Null));
+                }
             }
             let local_addr = match &endpoint {
                 ConnectedPoint::Listener { local_addr, .. } => local_addr.to_string(),
@@ -1236,6 +1514,7 @@ fn on_event(
         }
         SwarmEvent::OutgoingConnectionError { connection_id, peer_id, error, .. } => {
             if let Some(id) = st.by_conn.remove(&connection_id) {
+                st.relay_waiters.retain(|_, v| *v != id);
                 st.complete(ev_tx, id, Err(format!("l2p_dial: {}", error)));
             }
             st.push_event(ev_tx, json!({
@@ -1259,7 +1538,7 @@ fn on_event(
         SwarmEvent::NewExternalAddrOfPeer { peer_id, address } => {
             st.push_event(ev_tx, json!({"type":"new_external_addr_of_peer","peer_id": peer_id.to_string(),"address": address.to_string()}));
         }
-        SwarmEvent::Behaviour(be) => on_behaviour_event(be, st, ev_tx),
+        SwarmEvent::Behaviour(be) => on_behaviour_event(swarm, be, st, ev_tx),
         other => {
             st.push_event(ev_tx, json!({"type":"other","debug": format!("{:?}", other)}));
         }
@@ -1267,6 +1546,7 @@ fn on_event(
 }
 
 fn on_behaviour_event(
+    swarm: &mut Swarm<Behaviour>,
     be: BehaviourEvent,
     st: &mut TaskState,
     ev_tx: &std::sync::mpsc::SyncSender<String>,
@@ -1278,6 +1558,7 @@ fn on_behaviour_event(
                 Ok(d) => (Some(d.as_secs_f64() * 1000.0), None),
                 Err(e) => (None, Some(e.to_string())),
             };
+            if let Some(ms) = rtt_ms { st.rtt.insert(peer_id, ms); }
             if let Some(id) = st.ping_waiters.remove(&peer_id) {
                 let outcome = match (rtt_ms, &err) {
                     (Some(ms), _) => Ok(Outcome::Str(format!("{:.3}", ms))),
@@ -1318,6 +1599,32 @@ fn on_behaviour_event(
             st.push_event(ev_tx, json!({"type":"identify_error","peer_id": peer_id.to_string(),"error": error.to_string()}));
         }
         BehaviourEvent::Gossipsub(gossipsub::Event::Message { propagation_source, message, .. }) => {
+            let verdict = {
+                let guard = st.validator.lock().expect("l2p: validator lock");
+                match guard.as_ref() {
+                    Some(v) => {
+                        let topic = cstring_lossy(&message.topic.to_string());
+                        let source = cstring_lossy(&message.source.map(|p| p.to_string()).unwrap_or_default());
+                        let data = message.data.clone();
+                        let r = catch_unwind(AssertUnwindSafe(|| {
+                            (v.cb)(v.userdata as *mut c_void, topic.as_ptr(), source.as_ptr(),
+                                   data.as_ptr(), data.len())
+                        }));
+                        Some(r.unwrap_or(-1))
+                    }
+                    None => None,
+                }
+            };
+            if let Some(v) = verdict {
+                if let Some(g) = swarm.behaviour_mut().gossipsub.as_mut() {
+                    let acc = match v {
+                        1 => gossipsub::MessageAcceptance::Accept,
+                        0 => gossipsub::MessageAcceptance::Reject,
+                        _ => gossipsub::MessageAcceptance::Ignore,
+                    };
+                    let _ = g.report_message_validation_result(&message.id, &propagation_source, acc);
+                }
+            }
             st.push_event(ev_tx, json!({
                 "type":"gossipsub_message",
                 "topic": message.topic.to_string(),
@@ -1582,12 +1889,12 @@ fn send_blocking(
         return fail(LP2P_ERR, format!("{}: event loop terminated", fname));
     }
     let res = if timeout_ms < 0 {
-        match RT.handle().block_on(rx) {
+        match swarm.rt.handle().block_on(rx) {
             Ok(outcome) => outcome,
             Err(_) => return fail(LP2P_ERR, format!("{}: event loop terminated", fname)),
         }
     } else {
-        match RT.handle().block_on(async {
+        match swarm.rt.handle().block_on(async {
             tokio::time::timeout(Duration::from_millis(timeout_ms as u64), rx).await
         }) {
             Err(_) => return fail(LP2P_ETIMEOUT, format!("{}: timeout ({} ms); result will still arrive as a command_result event", fname, timeout_ms)),
@@ -1714,10 +2021,15 @@ pub extern "C" fn l2p_swarm_new(
             }
         };
         let listen_addrs = cfg.listen.clone().unwrap_or_default();
-        let mut swarm = match RT.handle().block_on(build_swarm(keypair.clone(), &cfg)) {
+        let rt = match make_runtime(&cfg) {
+            Ok(r) => Arc::new(r),
+            Err(e) => return fail(LP2P_ERR, format!("l2p_swarm_new: {}", e)),
+        };
+        let mut swarm = match rt.handle().block_on(build_swarm(keypair.clone(), &cfg)) {
             Ok(s) => s,
             Err(e) => return fail(LP2P_ERR, format!("l2p_swarm_new: {}", e)),
         };
+        let gate = swarm.behaviour().gate.gate.clone();
         let local_peer_id = swarm.local_peer_id().to_string();
         for addr in listen_addrs {
             match parse_addr(&addr).and_then(|a| swarm.listen_on(a).map_err(|e| e.to_string())) {
@@ -1727,15 +2039,20 @@ pub extern "C" fn l2p_swarm_new(
         }
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
         let (ev_tx, ev_rx) = std::sync::mpsc::sync_channel::<String>(EVENT_QUEUE_CAP);
-        let broker = StreamBroker::new(swarm.behaviour().stream.new_control());
+        let broker = StreamBroker::new(swarm.behaviour().stream.new_control(), rt.clone());
         broker.set_event_sender(ev_tx.clone());
-        RT.spawn(run_task(swarm, cmd_rx, ev_tx));
+        let validator: Arc<Mutex<Option<ValidatorEntry>>> = Arc::new(Mutex::new(None));
+        let task = rt.spawn(run_task(swarm, cmd_rx, ev_tx, validator.clone()));
         *out = Box::into_raw(Box::new(L2pSwarm {
             cmd_tx,
             ev_rx: Mutex::new(ev_rx),
             next_id: AtomicU64::new(1),
             local_peer_id,
             broker,
+            validator,
+            rt,
+            gate,
+            task: Mutex::new(Some(task)),
         }));
         ok_null()
     })
@@ -1761,9 +2078,12 @@ pub extern "C" fn l2p_swarm_free(s: *mut L2pSwarm) {
         let swarm = Box::from_raw(s);
         let (ack_tx, ack_rx) = oneshot::channel::<()>();
         if swarm.cmd_tx.send(Command::Shutdown(ack_tx)).is_ok() {
-            let _ = RT.handle().block_on(async {
+            let _ = swarm.rt.handle().block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), ack_rx).await
             });
+            if let Some(task) = swarm.task.lock().expect("l2p: task lock").take() {
+                task.abort();
+            }
         }
         drop(swarm);
     }
@@ -2117,6 +2437,180 @@ pub extern "C" fn l2p_swarm_nat_status(s: *mut L2pSwarm) -> L2pResult {
         let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
         send_blocking(swarm, "l2p_swarm_nat_status", LP2P_TIMEOUT_FOREVER, |id, reply| {
             Command::Query { kind: QueryKind::NatStatus, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_swarm_is_connected(s: *mut L2pSwarm, peer_id: *const c_char) -> L2pResult {
+    guard("l2p_swarm_is_connected", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let p = match arg_str(peer_id) { Ok(v) => v, Err(r) => return r };
+        let peer = match parse_peer(&p) { Ok(v) => v, Err(e) => return fail(LP2P_ERR, format!("l2p_swarm_is_connected: {}", e)) };
+        send_blocking(swarm, "l2p_swarm_is_connected", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::IsConnected { peer, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_swarm_add_peer_address(s: *mut L2pSwarm, peer_id: *const c_char, addr: *const c_char) -> L2pResult {
+    guard("l2p_swarm_add_peer_address", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let p = match arg_str(peer_id) { Ok(v) => v, Err(r) => return r };
+        let a = match arg_str(addr) { Ok(v) => v, Err(r) => return r };
+        let peer = match parse_peer(&p) { Ok(v) => v, Err(e) => return fail(LP2P_ERR, format!("l2p_swarm_add_peer_address: {}", e)) };
+        send_blocking(swarm, "l2p_swarm_add_peer_address", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::AddPeerAddress { peer, addr: a, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_swarm_dial_peer(s: *mut L2pSwarm, peer_id: *const c_char, timeout_ms: i64) -> L2pResult {
+    guard("l2p_swarm_dial_peer", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let p = match arg_str(peer_id) { Ok(v) => v, Err(r) => return r };
+        let peer = match parse_peer(&p) { Ok(v) => v, Err(e) => return fail(LP2P_ERR, format!("l2p_swarm_dial_peer: {}", e)) };
+        send_blocking(swarm, "l2p_swarm_dial_peer", timeout_ms, |id, reply| {
+            Command::DialPeer { peer, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_kad_store_records(s: *mut L2pSwarm) -> L2pResult {
+    guard("l2p_kad_store_records", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        send_blocking(swarm, "l2p_kad_store_records", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::Query { kind: QueryKind::KadStoreRecords, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_gossipsub_mesh_peers(s: *mut L2pSwarm, topic: *const c_char) -> L2pResult {
+    guard("l2p_gossipsub_mesh_peers", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let t = match arg_str(topic) { Ok(v) => v, Err(r) => return r };
+        send_blocking(swarm, "l2p_gossipsub_mesh_peers", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::GossipsubMeshPeers { topic: t, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_gossipsub_peer_protocols(s: *mut L2pSwarm) -> L2pResult {
+    guard("l2p_gossipsub_peer_protocols", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        send_blocking(swarm, "l2p_gossipsub_peer_protocols", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::GossipsubPeerProtocols { pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_gossipsub_blacklist(s: *mut L2pSwarm, peer_id: *const c_char) -> L2pResult {
+    guard("l2p_gossipsub_blacklist", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let p = match arg_str(peer_id) { Ok(v) => v, Err(r) => return r };
+        let peer = match parse_peer(&p) { Ok(v) => v, Err(e) => return fail(LP2P_ERR, format!("l2p_gossipsub_blacklist: {}", e)) };
+        send_blocking(swarm, "l2p_gossipsub_blacklist", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::GossipsubBlacklist { peer, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_gossipsub_add_explicit_peer(s: *mut L2pSwarm, peer_id: *const c_char) -> L2pResult {
+    guard("l2p_gossipsub_add_explicit_peer", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let p = match arg_str(peer_id) { Ok(v) => v, Err(r) => return r };
+        let peer = match parse_peer(&p) { Ok(v) => v, Err(e) => return fail(LP2P_ERR, format!("l2p_gossipsub_add_explicit_peer: {}", e)) };
+        send_blocking(swarm, "l2p_gossipsub_add_explicit_peer", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::GossipsubAddExplicit { peer, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_gossipsub_remove_explicit_peer(s: *mut L2pSwarm, peer_id: *const c_char) -> L2pResult {
+    guard("l2p_gossipsub_remove_explicit_peer", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let p = match arg_str(peer_id) { Ok(v) => v, Err(r) => return r };
+        let peer = match parse_peer(&p) { Ok(v) => v, Err(e) => return fail(LP2P_ERR, format!("l2p_gossipsub_remove_explicit_peer: {}", e)) };
+        send_blocking(swarm, "l2p_gossipsub_remove_explicit_peer", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::GossipsubRemoveExplicit { peer, pending: Pending { id, reply } }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_gossipsub_set_validator(s: *mut L2pSwarm, cb: Option<L2pValidatorCb>, userdata: *mut c_void) -> L2pResult {
+    guard("l2p_gossipsub_set_validator", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        *swarm.validator.lock().expect("l2p: validator lock") =
+            cb.map(|cb| ValidatorEntry { cb, userdata: userdata as usize });
+        ok_null()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_gossipsub_clear_validator(s: *mut L2pSwarm) -> L2pResult {
+    guard("l2p_gossipsub_clear_validator", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        *swarm.validator.lock().expect("l2p: validator lock") = None;
+        ok_null()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_set_connection_gater(s: *mut L2pSwarm, cb: Option<L2pGateCb>, userdata: *mut c_void) -> L2pResult {
+    guard("l2p_set_connection_gater", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        *swarm.gate.lock().expect("l2p: gate lock") =
+            cb.map(|cb| GateEntry { cb, userdata: userdata as usize });
+        ok_null()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_clear_connection_gater(s: *mut L2pSwarm) -> L2pResult {
+    guard("l2p_clear_connection_gater", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        *swarm.gate.lock().expect("l2p: gate lock") = None;
+        ok_null()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_multiaddr_valid(addr: *const c_char) -> L2pResult {
+    guard("l2p_multiaddr_valid", || {
+        match unsafe { arg_str(addr) } {
+            Ok(s) => ok_str(&s.parse::<Multiaddr>().is_ok().to_string()),
+            Err(r) => r,
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_peer_id_valid(peer_id: *const c_char) -> L2pResult {
+    guard("l2p_peer_id_valid", || {
+        match unsafe { arg_str(peer_id) } {
+            Ok(s) => ok_str(&s.parse::<PeerId>().is_ok().to_string()),
+            Err(r) => r,
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn l2p_peerstore_peer(s: *mut L2pSwarm, peer_id: *const c_char) -> L2pResult {
+    guard("l2p_peerstore_peer", || unsafe {
+        let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
+        let p = match arg_str(peer_id) { Ok(v) => v, Err(r) => return r };
+        let peer = match parse_peer(&p) { Ok(v) => v, Err(e) => return fail(LP2P_ERR, format!("l2p_peerstore_peer: {}", e)) };
+        send_blocking(swarm, "l2p_peerstore_peer", LP2P_TIMEOUT_FOREVER, |id, reply| {
+            Command::PeerstorePeer { peer, pending: Pending { id, reply } }
         })
     })
 }
@@ -2733,7 +3227,7 @@ pub extern "C" fn l2p_stream_handler_register(
             .insert(handler_id, HandlerEntry { protocol: proto.clone(), cb, userdata: userdata as usize });
         match swarm.broker.accept(proto) {
             Ok(incoming) => {
-                RT.spawn(stream_acceptor(swarm.broker.clone(), handler_id, incoming));
+                swarm.rt.spawn(stream_acceptor(swarm.broker.clone(), handler_id, incoming));
                 ok_str(&handler_id.to_string())
             }
             Err(e) => {
@@ -2776,9 +3270,9 @@ pub extern "C" fn l2p_stream_open(
             return fail(LP2P_ERR, "l2p_stream_open: stream service terminated".to_string());
         }
         let res = if timeout_ms < 0 {
-            RT.handle().block_on(rx)
+            swarm.rt.handle().block_on(rx)
         } else {
-            match RT.handle().block_on(async { tokio::time::timeout(Duration::from_millis(timeout_ms as u64), rx).await }) {
+            match swarm.rt.handle().block_on(async { tokio::time::timeout(Duration::from_millis(timeout_ms as u64), rx).await }) {
                 Ok(r) => r,
                 Err(_) => return fail(LP2P_ETIMEOUT, format!("l2p_stream_open: timeout ({} ms)", timeout_ms)),
             }
@@ -2791,7 +3285,7 @@ pub extern "C" fn l2p_stream_open(
         let stream_id = swarm.broker.next_stream.fetch_add(1, Ordering::Relaxed) as i64;
         let (op_tx, op_rx) = mpsc::channel::<StreamOp>(8);
         swarm.broker.streams.lock().expect("l2p: broker lock").insert(stream_id, op_tx);
-        RT.spawn(stream_task(st, op_rx));
+        swarm.rt.spawn(stream_task(st, op_rx));
         ok_str(&stream_id.to_string())
     })
 }
@@ -2801,6 +3295,7 @@ fn stream_op(
     fname: &'static str,
     stream_id: i64,
     timeout_ms: i64,
+    terminal: bool,
     make: impl FnOnce(oneshot::Sender<Result<Outcome, String>>) -> StreamOp,
 ) -> L2pResult {
     let tx = match swarm.broker.streams.lock().expect("l2p: broker lock").get(&stream_id).cloned() {
@@ -2808,17 +3303,20 @@ fn stream_op(
         None => return fail(LP2P_ERR, format!("{}: unknown stream {}", fname, stream_id)),
     };
     let (reply_tx, reply_rx) = oneshot::channel();
-    if RT.handle().block_on(tx.send(make(reply_tx))).is_err() {
+    if swarm.rt.handle().block_on(tx.send(make(reply_tx))).is_err() {
         return fail(LP2P_ERR, format!("{}: stream closed", fname));
     }
     let res = if timeout_ms < 0 {
-        RT.handle().block_on(reply_rx)
+        swarm.rt.handle().block_on(reply_rx)
     } else {
-        match RT.handle().block_on(async { tokio::time::timeout(Duration::from_millis(timeout_ms as u64), reply_rx).await }) {
+        match swarm.rt.handle().block_on(async { tokio::time::timeout(Duration::from_millis(timeout_ms as u64), reply_rx).await }) {
             Ok(r) => r,
             Err(_) => return fail(LP2P_ETIMEOUT, format!("{}: timeout ({} ms)", fname, timeout_ms)),
         }
     };
+    if terminal {
+        swarm.broker.streams.lock().expect("l2p: broker lock").remove(&stream_id);
+    }
     match res {
         Ok(Ok(outcome)) => outcome_to_l2p(Ok(outcome)),
         Ok(Err(e)) => fail(LP2P_ERR, format!("{}: {}", fname, e)),
@@ -2830,7 +3328,7 @@ fn stream_op(
 pub extern "C" fn l2p_stream_read(s: *mut L2pSwarm, stream_id: i64, max: usize, timeout_ms: i64) -> L2pResult {
     guard("l2p_stream_read", || unsafe {
         let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
-        stream_op(swarm, "l2p_stream_read", stream_id, timeout_ms, |reply| StreamOp::Read { max, reply })
+        stream_op(swarm, "l2p_stream_read", stream_id, timeout_ms, false, |reply| StreamOp::Read { max, reply })
     })
 }
 
@@ -2848,7 +3346,7 @@ pub extern "C" fn l2p_stream_write(
             return einval();
         }
         let payload = if len == 0 { Vec::new() } else { std::slice::from_raw_parts(data, len).to_vec() };
-        stream_op(swarm, "l2p_stream_write", stream_id, timeout_ms, |reply| StreamOp::Write { data: payload, reply })
+        stream_op(swarm, "l2p_stream_write", stream_id, timeout_ms, false, |reply| StreamOp::Write { data: payload, reply })
     })
 }
 
@@ -2856,7 +3354,7 @@ pub extern "C" fn l2p_stream_write(
 pub extern "C" fn l2p_stream_close(s: *mut L2pSwarm, stream_id: i64) -> L2pResult {
     guard("l2p_stream_close", || unsafe {
         let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
-        stream_op(swarm, "l2p_stream_close", stream_id, LP2P_TIMEOUT_FOREVER, |reply| StreamOp::Close { reply })
+        stream_op(swarm, "l2p_stream_close", stream_id, LP2P_TIMEOUT_FOREVER, true, |reply| StreamOp::Close { reply })
     })
 }
 
@@ -2864,7 +3362,7 @@ pub extern "C" fn l2p_stream_close(s: *mut L2pSwarm, stream_id: i64) -> L2pResul
 pub extern "C" fn l2p_stream_reset(s: *mut L2pSwarm, stream_id: i64) -> L2pResult {
     guard("l2p_stream_reset", || unsafe {
         let swarm = match swarm_ref(s) { Ok(v) => v, Err(r) => return r };
-        stream_op(swarm, "l2p_stream_reset", stream_id, LP2P_TIMEOUT_FOREVER, |reply| StreamOp::Reset { reply })
+        stream_op(swarm, "l2p_stream_reset", stream_id, LP2P_TIMEOUT_FOREVER, true, |reply| StreamOp::Reset { reply })
     })
 }
 

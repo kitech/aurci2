@@ -112,7 +112,7 @@ l2p_result l2p_key_peer_id(const char *key_hex);
 
 /* ---- swarm lifecycle ------------------------------------------------------
  * config_json: all fields optional ({"listen":[...], "enable_mdns":false,
- * "enable_kad":true, "kad_mode":"client",  /* client|server|auto */ "enable_identify":true,
+ * "enable_kad":true, "kad_mode":"client" (client|server|auto), "enable_identify":true,
  * "enable_ping":true, "enable_gossipsub":true,
  * "enable_request_response":false, "request_response_protocol":"/app/req/1",
  * "enable_relay_client":false, "enable_relay_server":false,
@@ -121,14 +121,19 @@ l2p_result l2p_key_peer_id(const char *key_hex);
  * "ping_interval_secs":15, "gossipsub_heartbeat_ms":1000,
  * "gossipsub_mesh_n":6, "gossipsub_mesh_n_low":5, "gossipsub_mesh_n_high":12,
  * "gossipsub_max_transmit_size":1048576,
- * "gossipsub_validation_mode":"strict",  /* strict|permissive|anonymous|none */
+ * "gossipsub_validation_mode":"strict" (strict|permissive|anonymous|none),
  * "gossipsub_flood_publish":false, "gossipsub_validate_messages":false,
  * "kad_bootstrap_peers":["/ip4/1.2.3.4/tcp/4001/p2p/12D3Koo..."],
  * "kad_query_timeout_secs":60, "kad_parallelism":3,
  * "identify_interval_secs":300, "identify_cache_size":100,
  * "identify_hide_listen_addrs":false, "identify_push_listen_addr_updates":true,
  * "dial_concurrency_factor":8, "max_negotiating_inbound_streams":128,
- * "security":"noise",  /* noise|tls */
+ * "tcp_ttl":64, "tcp_nodelay":true, "yamux_max_num_streams":8192,
+ * "mdns_ttl_secs":360, "mdns_query_interval_secs":300, "mdns_enable_ipv6":false,
+ * "autonat_timeout_secs":10, "autonat_boot_delay_secs":10,
+ * "autonat_refresh_interval_secs":1800, "autonat_retry_interval_secs":60,
+ * "autonat_use_connected":true, "autonat_confidence_max":3,
+ * "security":"noise" (noise|tls),
  * "external_addresses":["/ip4/1.2.3.4/tcp/4001"],
  * "max_established_connections":256, "max_pending_incoming_per_source":8,
  * "max_pending_outgoing":64, "max_established_per_peer":4,
@@ -172,6 +177,36 @@ l2p_result l2p_gossipsub_peer_topics(l2p_swarm *s);
 l2p_result l2p_swarm_routing_peers(l2p_swarm *s);
 l2p_result l2p_swarm_network_info(l2p_swarm *s);
 l2p_result l2p_swarm_nat_status(l2p_swarm *s);   /* {"autonat":..,"external_addrs":..,"relay_reservations":..} */
+l2p_result l2p_swarm_is_connected(l2p_swarm *s, const char *peer_id);   /* "true"/"false" */
+l2p_result l2p_swarm_add_peer_address(l2p_swarm *s, const char *peer_id, const char *addr);
+l2p_result l2p_swarm_dial_peer(l2p_swarm *s, const char *peer_id, int64_t timeout_ms);
+l2p_result l2p_kad_store_records(l2p_swarm *s);                          /* JSON array */
+l2p_result l2p_gossipsub_mesh_peers(l2p_swarm *s, const char *topic);     /* JSON array */
+l2p_result l2p_gossipsub_peer_protocols(l2p_swarm *s);                    /* JSON object */
+l2p_result l2p_gossipsub_blacklist(l2p_swarm *s, const char *peer_id);
+l2p_result l2p_gossipsub_add_explicit_peer(l2p_swarm *s, const char *peer_id);
+l2p_result l2p_gossipsub_remove_explicit_peer(l2p_swarm *s, const char *peer_id);
+
+/* GossipSub message validator (optional). The callback runs on the swarm task
+ * thread: return quickly and do not call back into this library.
+ * Return 1 = accept, 0 = reject, anything else = ignore.
+ * Only effective with "gossipsub_validate_messages":true. */
+typedef int32_t (*l2p_validator_cb)(void *userdata, const char *topic,
+                                   const char *source, const uint8_t *data, size_t len);
+
+l2p_result l2p_gossipsub_set_validator(l2p_swarm *s, l2p_validator_cb cb, void *userdata);
+l2p_result l2p_gossipsub_clear_validator(l2p_swarm *s);
+l2p_result l2p_multiaddr_valid(const char *addr);       /* "true"/"false" */
+l2p_result l2p_peer_id_valid(const char *peer_id);      /* "true"/"false" */
+l2p_result l2p_peerstore_peer(l2p_swarm *s, const char *peer_id);  /* JSON */
+
+/* Connection gater (optional). The callback runs on the swarm task thread:
+ * return quickly and do not call back into this library.
+ * Return 0 to deny an inbound connection, anything else to accept. */
+typedef int32_t (*l2p_gate_cb)(void *userdata, const char *remote_addr);
+
+l2p_result l2p_set_connection_gater(l2p_swarm *s, l2p_gate_cb cb, void *userdata);
+l2p_result l2p_clear_connection_gater(l2p_swarm *s);
 
 /* ---- gossipsub (local, immediate) ---------------------------------------- */
 

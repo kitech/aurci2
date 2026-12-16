@@ -76,6 +76,10 @@ data/len 语义：
 | swarm_routing_peers | JSON 数组（peer id 字符串） | strlen+1 |
 | swarm_network_info | JSON 对象（连接计数） | strlen+1 |
 | swarm_nat_status | JSON 对象（NAT/relay 状态） | strlen+1 |
+| swarm_is_connected | "true"/"false" | strlen+1 |
+| kad_store_records | JSON 数组 | strlen+1 |
+| gossipsub_mesh_peers | JSON 数组 | strlen+1 |
+| gossipsub_peer_protocols | JSON 对象 | strlen+1 |
 | key_peer_id / swarm_local_peer_id | PeerId 字符串 | strlen+1 |
 | peer_info | identify info JSON | strlen+1 |
 | *_async | command_id 十进制字符串 | strlen+1 |
@@ -115,7 +119,7 @@ l2p_result l2p_dial_async(l2p_swarm *s, const char *addr);
 - dial 两段式：命令回执只覆盖 `swarm.dial()` 的同步错误（地址解析/立即失败），
   终态由 connection_id 配对事件给出。
 
-## 6. v1.0 函数清单（64 个导出符号）
+## 6. v1.0 函数清单（80 个导出符号）
 
 身份密钥（6）：
 
@@ -161,6 +165,11 @@ config_json 全字段可选（未写字段按缺省）：
   "identify_interval_secs":300, "identify_cache_size":100,
   "identify_hide_listen_addrs":false, "identify_push_listen_addr_updates":true,
   "dial_concurrency_factor":8, "max_negotiating_inbound_streams":128,
+  "tcp_ttl":64, "tcp_nodelay":true, "yamux_max_num_streams":8192,
+  "mdns_ttl_secs":360, "mdns_query_interval_secs":300, "mdns_enable_ipv6":false,
+  "autonat_timeout_secs":10, "autonat_boot_delay_secs":10,
+  "autonat_refresh_interval_secs":1800, "autonat_retry_interval_secs":60,
+  "autonat_use_connected":true, "autonat_confidence_max":3,
   "security":"noise", "external_addresses":["/ip4/1.2.3.4/tcp/4001"],
   "max_established_connections":256, "max_pending_incoming_per_source":8,
   "max_pending_outgoing":64, "max_established_per_peer":4,
@@ -212,6 +221,15 @@ l2p_result l2p_gossipsub_peer_topics(l2p_swarm *s);   /* {topic: [peer id]} */
 l2p_result l2p_swarm_routing_peers(l2p_swarm *s);     /* kad 路由表 [peer id] */
 l2p_result l2p_swarm_network_info(l2p_swarm *s);      /* 连接计数 JSON */
 l2p_result l2p_swarm_nat_status(l2p_swarm *s);        /* NAT/relay 状态 JSON */
+l2p_result l2p_swarm_is_connected(l2p_swarm *s, const char *peer_id);
+l2p_result l2p_swarm_add_peer_address(l2p_swarm *s, const char *peer_id, const char *addr);
+l2p_result l2p_swarm_dial_peer(l2p_swarm *s, const char *peer_id, int64_t timeout_ms);
+l2p_result l2p_kad_store_records(l2p_swarm *s);
+l2p_result l2p_gossipsub_mesh_peers(l2p_swarm *s, const char *topic);
+l2p_result l2p_gossipsub_peer_protocols(l2p_swarm *s);
+l2p_result l2p_gossipsub_blacklist(l2p_swarm *s, const char *peer_id);
+l2p_result l2p_gossipsub_add_explicit_peer(l2p_swarm *s, const char *peer_id);
+l2p_result l2p_gossipsub_remove_explicit_peer(l2p_swarm *s, const char *peer_id);
 ```
 
 gossipsub（3，本地即时）：
@@ -229,6 +247,34 @@ l2p_result l2p_gossipsub_report_validation(l2p_swarm *s, const char *message_id_
 - `gossipsub_validate_messages: true` 时消息不会自动转发/投递：应用收到
   `gossipsub_message`（含 `message_id`）后必须调用
   `l2p_gossipsub_report_validation(..., "accept"|"reject"|"ignore")`。
+
+GossipSub 同步 validator（2，可选）：
+
+```c
+typedef int32_t (*l2p_validator_cb)(void *userdata, const char *topic,
+                                   const char *source, const uint8_t *data, size_t len);
+
+l2p_result l2p_gossipsub_set_validator(l2p_swarm *s, l2p_validator_cb cb, void *userdata);
+l2p_result l2p_gossipsub_clear_validator(l2p_swarm *s);
+```
+
+- 回调在 swarm task 线程执行：必须快速返回，禁止回调进本库（重入）。
+- 返回值：1=accept、0=reject、其它=ignore；仅在
+  `gossipsub_validate_messages:true` 时生效。
+- panic 会被捕获并按 ignore 处理。
+- DHT record validator 不做（已按你的要求移除）。
+
+连接门控（2，可选）：
+
+```c
+typedef int32_t (*l2p_gate_cb)(void *userdata, const char *remote_addr);
+
+l2p_result l2p_set_connection_gater(l2p_swarm *s, l2p_gate_cb cb, void *userdata);
+l2p_result l2p_clear_connection_gater(l2p_swarm *s);
+```
+
+- 在 `handle_pending_inbound_connection` 中调用：返回 0 拒绝入站连接，其它值放行。
+- 回调在 swarm task 线程执行：快速返回、禁止重入；panic 被捕获并按放行处理。
 
 request-response（3）：
 
