@@ -1,7 +1,7 @@
 pkgbase = qrcode-rust
 	pkgdesc = A cross-platform library for retrieving per-address debug information from files with DWARF debug informatio
 	pkgver = 0.14.1
-	pkgrel = 1
+	pkgrel = 2
 	url = https://docs.rs/
 	arch = x86_64
 	license = Apache-2.0 OR MIT

@@ -3,7 +3,7 @@
 
 pkgname=qrcode-rust
 pkgver=0.14.1
-pkgrel=1
+pkgrel=2
 pkgdesc="A cross-platform library for retrieving per-address debug information from files with DWARF debug informatio"
 arch=('x86_64')
 url="https://docs.rs/${_pkgname}"
@@ -32,6 +32,11 @@ prepare() {
 }
 
 build() {
+  # 统一体积优化（不改上游 Cargo.toml）
+  export CARGO_PROFILE_RELEASE_LTO=fat
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+  export CARGO_PROFILE_RELEASE_PANIC=abort
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
   rustc --version
   cargo --version
   if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then

@@ -5,7 +5,7 @@ pkgname=lingua-c
 _pkgname=lingua
 pkgver=1.8.0
 _pkgver=0.3.0
-pkgrel=4
+pkgrel=5
 pkgdesc="An accurate natural language detection library, suitable for short text and mixed-language text"
 arch=('x86_64')
 url="https://docs.rs/${pkgname}"
@@ -37,6 +37,11 @@ prepare() {
 }
 
 build() {
+  # 统一体积优化（不改上游 Cargo.toml）
+  export CARGO_PROFILE_RELEASE_LTO=fat
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+  export CARGO_PROFILE_RELEASE_PANIC=abort
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
   rustc --version
   cargo --version
   if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then

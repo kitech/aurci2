@@ -165,6 +165,8 @@ config_json 全字段可选（未写字段按缺省）：
   "identify_interval_secs":300, "identify_cache_size":100,
   "identify_hide_listen_addrs":false, "identify_push_listen_addr_updates":true,
   "dial_concurrency_factor":8, "max_negotiating_inbound_streams":128,
+  "runtime_worker_threads":4, "runtime_max_blocking_threads":64,
+  "runtime_thread_name":"l2p", "runtime_thread_keep_alive_secs":10,
   "tcp_ttl":64, "tcp_nodelay":true, "yamux_max_num_streams":8192,
   "mdns_ttl_secs":360, "mdns_query_interval_secs":300, "mdns_enable_ipv6":false,
   "autonat_timeout_secs":10, "autonat_boot_delay_secs":10,

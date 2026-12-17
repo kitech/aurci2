@@ -1,7 +1,7 @@
 pkgbase = libcfd-rsc
 	pkgdesc = Cloudflare Tunnel client library (libcfd): QUIC/HTTP2 edge, quick/named tunnels
 	pkgver = 0.3.1
-	pkgrel = 1
+	pkgrel = 2
 	url = https://github.com/apersomany/libcfd
 	arch = x86_64
 	license = Apache-2.0

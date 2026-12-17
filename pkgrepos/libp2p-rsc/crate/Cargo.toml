@@ -13,7 +13,7 @@ path = "lib.rs"
 
 [dependencies]
 libp2p = { version = "0.57", features = [
-    "tcp", "dns", "quic", "websocket", "yamux", "noise", "ed25519", "ecdsa", "secp256k1", "tls",
+    "tcp", "dns", "quic", "websocket", "yamux", "noise", "ed25519", "ecdsa", "secp256k1", "rsa", "tls",
     "ping", "identify", "gossipsub", "request-response", "cbor",
     "kad", "mdns", "relay", "dcutr", "autonat", "upnp", "memory-connection-limits",
     "tokio", "macros",
@@ -27,5 +27,8 @@ base64 = "0.22"
 hex = "0.4"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+opt-level = "s"
 strip = "symbols"

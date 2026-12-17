@@ -2,7 +2,7 @@
 
 pkgname=reqwest-dav-rsc
 pkgver=0.3.3
-pkgrel=1
+pkgrel=3
 pkgdesc='Synchronous C API for the Rust reqwest_dav WebDAV client (librwdav)'
 arch=('x86_64')
 url='https://github.com/niuhuan/reqwest_dav'
@@ -14,6 +14,8 @@ source=()
 sha256sums=()
 
 build() {
+  # 明确使用系统 OpenSSL, 避免意外 vendored
+  export OPENSSL_NO_VENDOR=1
   rustc --version
   cargo --version
   if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then

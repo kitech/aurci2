@@ -3,7 +3,7 @@
 
 pkgname=noorfetch
 pkgver=3.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Minimal and fast system information fetch tool written in Rust"
 arch=('x86_64')
 url="https://codeberg.org/limforge/${pkgname}"
@@ -28,6 +28,11 @@ prepare() {
 }
 
 build() {
+  # 统一体积优化（不改上游 Cargo.toml）
+  export CARGO_PROFILE_RELEASE_LTO=fat
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+  export CARGO_PROFILE_RELEASE_PANIC=abort
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
   rustc --version
   cargo --version
   if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then

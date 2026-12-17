@@ -4,7 +4,7 @@
 
 pkgname=opendal-rsc
 pkgver=0.59.5
-pkgrel=3
+pkgrel=4
 pkgdesc='C binding for Apache OpenDAL: one API for S3, GCS, fs and 50+ storage services'
 arch=('x86_64')
 url='https://github.com/apache/opendal'
@@ -21,6 +21,11 @@ sha256sums=('SKIP')
 _features='opendal/services-memory,opendal/services-fs,opendal/services-github,opendal/services-sftp,opendal/services-webdav,opendal/services-http'
 
 build() {
+  # 统一体积优化（不改上游 Cargo.toml）
+  export CARGO_PROFILE_RELEASE_LTO=fat
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+  export CARGO_PROFILE_RELEASE_PANIC=abort
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
   rustc --version
   cargo --version
   if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then

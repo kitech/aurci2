@@ -155,6 +155,15 @@ fn make_runtime(cfg: &Config) -> Result<tokio::runtime::Runtime, String> {
     if let Some(n) = cfg.runtime_worker_threads {
         b.worker_threads(n);
     }
+    if let Some(n) = cfg.runtime_max_blocking_threads {
+        b.max_blocking_threads(n);
+    }
+    if let Some(name) = &cfg.runtime_thread_name {
+        b.thread_name(name);
+    }
+    if let Some(secs) = cfg.runtime_thread_keep_alive_secs {
+        b.thread_keep_alive(Duration::from_secs(secs));
+    }
     b.enable_all()
         .build()
         .map_err(|e| format!("tokio runtime: {}", e))
@@ -579,6 +588,9 @@ struct Config {
     relay_max_circuit_duration_secs: Option<u64>,
     relay_max_circuit_bytes: Option<u64>,
     runtime_worker_threads: Option<usize>,
+    runtime_max_blocking_threads: Option<usize>,
+    runtime_thread_name: Option<String>,
+    runtime_thread_keep_alive_secs: Option<u64>,
 }
 
 fn opt_bool(v: Option<bool>, default: bool) -> bool {
