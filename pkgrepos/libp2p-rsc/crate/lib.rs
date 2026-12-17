@@ -18,6 +18,7 @@ use base64::Engine;
 use futures::StreamExt;
 use libp2p::core::transport::ListenerId;
 use libp2p::core::ConnectedPoint;
+use libp2p::kad::store::RecordStore;
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::DialOpts;
@@ -125,6 +126,7 @@ impl NetworkBehaviour for GateBehaviour {
         _peer: PeerId,
         _addr: &Multiaddr,
         _role_override: libp2p::core::Endpoint,
+        _port_use: libp2p::core::transport::PortUse,
     ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
         Ok(libp2p::swarm::dummy::ConnectionHandler)
     }
@@ -400,7 +402,11 @@ async fn stream_service(mut control: stream::Control, mut rx: mpsc::UnboundedRec
     while let Some(cmd) = rx.recv().await {
         match cmd {
             ServiceCmd::Accept { protocol, reply } => {
-                let _ = reply.send(control.accept(StreamProtocol::new(&protocol)).map_err(|e| e.to_string()));
+                let sp = match StreamProtocol::try_from_owned(protocol.clone()) {
+                    Ok(v) => v,
+                    Err(e) => { let _ = reply.send(Err(e.to_string())); return; }
+                };
+                let _ = reply.send(control.accept(sp).map_err(|e| e.to_string()));
             }
             ServiceCmd::Open { peer, protocol, reply } => {
                 match control.open_stream(peer, StreamProtocol::new(&protocol)).await {
@@ -782,7 +788,7 @@ async fn build_swarm(
         limits: libp2p::connection_limits::Behaviour::new({
             let mut l = libp2p::connection_limits::ConnectionLimits::default();
             if let Some(v) = cfg.max_established_connections { l = l.with_max_established(Some(v)); }
-            if let Some(v) = cfg.max_pending_incoming_per_source { l = l.with_max_pending_incoming_per_source(Some(v)); }
+            if let Some(v) = cfg.max_pending_incoming_per_source { l = l.with_max_pending_incoming(Some(v)); }
             if let Some(v) = cfg.max_pending_outgoing { l = l.with_max_pending_outgoing(Some(v)); }
             if let Some(v) = cfg.max_established_per_peer { l = l.with_max_established_per_peer(Some(v)); }
             if let Some(v) = cfg.max_established_incoming { l = l.with_max_established_incoming(Some(v)); }
@@ -1490,7 +1496,7 @@ fn on_event(
             if let Some(id) = st.by_listener.remove(&listener_id) {
                 st.complete(ev_tx, id, Err(format!("l2p_listen: listener closed: {:?}", reason)));
             }
-            st.push_event(ev_tx, json!({"type":"listener_closed","listener_id": format!("{:?}", listener_id),"reason": reason.map(|e| e.to_string()).unwrap_or_default()}));
+            st.push_event(ev_tx, json!({"type":"listener_closed","listener_id": format!("{:?}", listener_id),"reason": reason.map(|_| "closed".to_string()).unwrap_or_default()}));
         }
         SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
             if let Some(id) = st.by_conn.remove(&connection_id) {

@@ -26,6 +26,10 @@ on:
 # gcc49-multilib
 
 # temp packages
+# zig-nollvm-git 48m
+# lightpanda 25m
+# vlang-git 514s
+# vox-git 398s
 # lib32-gtk2
 # adwaita-dark
 # gtk-theme-switch2
@@ -118,7 +122,6 @@ jobs:
           filezilla-gtk2
           reqwest-dav-rsc
           lightpanda-bin
-          lightpanda
           ol
           obscura-browser-bin
           libp2p-rsc
@@ -130,7 +133,6 @@ jobs:
           freefilesync-bin
           lingua-c
           littlesnitch-bin
-          zig-nollvm-git
           codebuff-bin
           lib32-apulse
           authelia-bin
@@ -138,8 +140,6 @@ jobs:
           horcrux-git
           ombracrux-bin
           vlang-bin
-          vlang-git
-          vox-git
           appimageupdate-git
           fanyi-git
           netsurf-git
