@@ -441,7 +441,9 @@ upnp::tokio::Behaviour::default()                                 // tokio 专�
 ## 10. 打包
 
 - `depends=('glibc' 'gcc-libs')`（tcp/quic 栈无 openssl；websocket 才需要）。
-- `makedepends=('rust' 'cargo' 'patchelf')`；rust ≥1.88（edition 2024）。
+- `makedepends=('rust>=1.88' 'cargo' 'patchelf')`；rust ≥1.88（edition 2024）。
+  已验证工具链：rustc/cargo 1.98.1；build() 中用 vercmp 校验 rust < 1.128
+  （pacman 不支持单独的 `<` 约束，所以上限在构建时检查）。
 - license=('MIT')（libp2p 0.57.1 meta crate 仅 MIT）。
 - features：`tcp dns quic websocket yamux noise ed25519 ecdsa secp256k1 tls ping
   identify gossipsub cbor request-response kad mdns relay dcutr autonat upnp

@@ -10,7 +10,7 @@ pkgdesc="An accurate natural language detection library, suitable for short text
 arch=('x86_64')
 url="https://docs.rs/${pkgname}"
 license=('Apache-2.0')
-makedepends=('cargo')
+makedepends=('cargo' 'rust>=1.88')
 depends=('glibc')
 source=("https://github.com/Hkmu/react-native-${_pkgname}/archive/refs/tags/v${_pkgver}.tar.gz")
 sha256sums=('472becfbac08a03433d9454affe3baf55d5a0ccec3900fd9cdeb5f0d4102ea03')
@@ -18,7 +18,14 @@ sha256sums=('472becfbac08a03433d9454affe3baf55d5a0ccec3900fd9cdeb5f0d4102ea03')
 prepare() {
   cd "react-native-${_pkgname}-${_pkgver}/rust"
 
-  export CARGO_HOME="$srcdir/cargo-home"
+  # CI 内共享 Rust 编译缓存；本地仍用包内目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_HOME=/tmp/aurci-cargo-home
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   # cargo fetch --locked
   cargo fetch
   # echo "[lib]" >> Cargo.toml
@@ -30,10 +37,21 @@ prepare() {
 }
 
 build() {
+  rustc --version
+  cargo --version
+  if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then
+    error "rust >= 1.128 is not supported"
+  fi
   cd "react-native-${_pkgname}-${_pkgver}/rust"
 
-  export CARGO_HOME="${srcdir}/cargo-home"
-  export CARGO_TARGET_DIR=target
+  # CI 内共享 Rust 编译缓存；本地仍用包内目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_HOME=/tmp/aurci-cargo-home
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   export RUSTFLAGS="-C prefer-dynamic"
 
   # cargo build --frozen --release --features="bin"
@@ -44,16 +62,29 @@ build() {
 }
 
 package() {
+  # 与 build() 使用同一目标目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   cd "react-native-${_pkgname}-${_pkgver}/rust"
 
-  export CARGO_HOME="${srcdir}/cargo-home"
+  # CI 内共享 Rust 编译缓存；本地仍用包内目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_HOME=/tmp/aurci-cargo-home
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   # cargo install --frozen --root "${pkgdir}/usr" --path . --no-track
 
-  ls -lh target/release/
+  ls -lh ${CARGO_TARGET_DIR:-target}/release/
 
   mkdir -p ${pkgdir}/usr/{bin,lib}
-  install -Dm755 target/release/liblingua_native.a "${pkgdir}/usr/lib/"
-  install -Dm755 target/release/liblingua_native.so "${pkgdir}/usr/lib/"
+  install -Dm755 ${CARGO_TARGET_DIR:-target}/release/liblingua_native.a "${pkgdir}/usr/lib/"
+  install -Dm755 ${CARGO_TARGET_DIR:-target}/release/liblingua_native.so "${pkgdir}/usr/lib/"
   # install -Dm755 target/release/addr2line "${pkgdir}/usr/bin/${pkgname}"
   # install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${_pkgname}/LICENSE"
 }

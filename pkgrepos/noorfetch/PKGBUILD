@@ -8,7 +8,7 @@ pkgdesc="Minimal and fast system information fetch tool written in Rust"
 arch=('x86_64')
 url="https://codeberg.org/limforge/${pkgname}"
 license=('GPL-3.0-or-later')
-makedepends=('cargo')
+makedepends=('cargo' 'rust>=1.88')
 depends=('glibc' 'libgcc')
 source=("https://codeberg.org/limforge/${pkgname}/archive/${pkgver}.tar.gz")
 sha256sums=('b2ade672f29545880815377478e83dc0651333089f8dd00d8cc17a066e5bed34')
@@ -16,19 +16,43 @@ sha256sums=('b2ade672f29545880815377478e83dc0651333089f8dd00d8cc17a066e5bed34')
 prepare() {
   cd "${pkgname}"
 
-  export CARGO_HOME="$srcdir/cargo-home"
+  # CI 内共享 Rust 编译缓存；本地仍用包内目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_HOME=/tmp/aurci-cargo-home
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   cargo fetch --locked
 }
 
 build() {
+  rustc --version
+  cargo --version
+  if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then
+    error "rust >= 1.128 is not supported"
+  fi
   cd "${pkgname}"
 
-  export CARGO_HOME="${srcdir}/cargo-home"
-  export CARGO_TARGET_DIR=target
+  # CI 内共享 Rust 编译缓存；本地仍用包内目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_HOME=/tmp/aurci-cargo-home
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   cargo build --frozen --release
 }
 
 package() {
+  # 与 build() 使用同一目标目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   cd "${pkgname}"
 
   cargo install --frozen --root "${pkgdir}/usr" --path . --no-track

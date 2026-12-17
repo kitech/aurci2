@@ -8,15 +8,26 @@ arch=('x86_64')
 url='https://github.com/libp2p/rust-libp2p'
 license=('MIT')
 depends=('glibc' 'gcc-libs')
-makedepends=('rust' 'cargo' 'patchelf')
+makedepends=('rust>=1.88' 'cargo' 'patchelf')
 options=('!strip')
 source=()
 sha256sums=()
 
 build() {
+  rustc --version
+  cargo --version
+  if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then
+    error "rust >= 1.128 is not supported"
+  fi
   cd "$startdir"
-  export CARGO_HOME="$srcdir/cargo-home"
-  export CARGO_TARGET_DIR="$srcdir/target"
+  # CI 内共享 Rust 编译缓存；本地仍用包内目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_HOME=/tmp/aurci-cargo-home
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   # dylib 需要保留符号表与 .rustc 元数据，strip=symbols 会破坏它
   export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 
@@ -30,14 +41,14 @@ build() {
 
   # 1) cdylib：C ABI
   sed -i 's/^crate-type = .*/crate-type = ["cdylib"]/' "$srcdir/crate-work/Cargo.toml"
-  cargo build --release -j1 --manifest-path "$srcdir/crate-work/Cargo.toml"
-  cp -f "$srcdir/target/release/libp2p_rsc.so" "$srcdir/libp2p-rsc.so"
+  cargo build --release -j1 --locked --manifest-path "$srcdir/crate-work/Cargo.toml"
+  cp -f "${CARGO_TARGET_DIR:-$srcdir/target}/release/libp2p_rsc.so" "$srcdir/libp2p-rsc.so"
   patchelf --set-soname libp2p-rsc.so "$srcdir/libp2p-rsc.so"
 
   # 2) dylib：Rust ABI
   sed -i 's/^crate-type = .*/crate-type = ["dylib"]/' "$srcdir/crate-work/Cargo.toml"
-  cargo build --release -j1 --manifest-path "$srcdir/crate-work/Cargo.toml"
-  cp -f "$srcdir/target/release/libp2p_rsc.so" "$srcdir/libp2p-rsn.so"
+  cargo build --release -j1 --locked --manifest-path "$srcdir/crate-work/Cargo.toml"
+  cp -f "${CARGO_TARGET_DIR:-$srcdir/target}/release/libp2p_rsc.so" "$srcdir/libp2p-rsn.so"
   patchelf --set-soname libp2p-rsn.so "$srcdir/libp2p-rsn.so"
 }
 

@@ -8,7 +8,7 @@ pkgdesc="A cross-platform library for retrieving per-address debug information f
 arch=('x86_64')
 url="https://docs.rs/${_pkgname}"
 license=('Apache-2.0 OR MIT')
-makedepends=('cargo')
+makedepends=('cargo' 'rust>=1.88')
 depends=('glibc')
 source=("https://github.com/kennytm/${pkgname}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('4c97b35f599282571198710947d82d05b96eb309dd1ba65840f8877d608babb2')
@@ -17,7 +17,14 @@ prepare() {
   cd "${pkgname}-${pkgver}"
 
   set -x
-  export CARGO_HOME="$srcdir/cargo-home"
+  # CI 内共享 Rust 编译缓存；本地仍用包内目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_HOME=/tmp/aurci-cargo-home
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   # cargo fetch --locked
   cargo fetch
   echo "[lib]" >> Cargo.toml
@@ -25,24 +32,41 @@ prepare() {
 }
 
 build() {
+  rustc --version
+  cargo --version
+  if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then
+    error "rust >= 1.128 is not supported"
+  fi
   cd "${pkgname}-${pkgver}"
 
-  export CARGO_HOME="${srcdir}/cargo-home"
-  export CARGO_TARGET_DIR=target
+  # CI 内共享 Rust 编译缓存；本地仍用包内目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_HOME=/tmp/aurci-cargo-home
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   export RUSTFLAGS="-C prefer-dynamic"
   # cargo build --frozen --release --features="bin"
   cargo build --frozen --release
-  ls -lh target/release/
+  ls -lh ${CARGO_TARGET_DIR:-target}/release/
 }
 
 package() {
+  # 与 build() 使用同一目标目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   cd "${pkgname}-${pkgver}"
 
   cargo install --frozen --root "${pkgdir}/usr" --path . --no-track
 
   mkdir -p ${pkgdir}/usr/{bin,lib}
-  install -Dm755 target/release/libqrcode.rlib "${pkgdir}/usr/lib/"
-  install -Dm755 target/release/libqrcode.so "${pkgdir}/usr/lib/libqrcode-rs.so"
+  install -Dm755 ${CARGO_TARGET_DIR:-target}/release/libqrcode.rlib "${pkgdir}/usr/lib/"
+  install -Dm755 ${CARGO_TARGET_DIR:-target}/release/libqrcode.so "${pkgdir}/usr/lib/libqrcode-rs.so"
   # install -Dm755 target/release/qrencode "${pkgdir}/usr/bin/${pkgname}-rs"
   # install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   mv ${pkgdir}/usr/bin/{qrencode,qrencode-rs}

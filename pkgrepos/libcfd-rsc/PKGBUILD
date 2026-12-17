@@ -11,7 +11,7 @@ arch=('x86_64')
 url='https://github.com/apersomany/libcfd'
 license=('Apache-2.0')
 depends=('glibc' 'gcc-libs')
-makedepends=('rust' 'cargo' 'git' 'gcc' 'patchelf')
+makedepends=('rust>=1.88' 'cargo' 'git' 'gcc' 'patchelf')
 options=('!strip')
 source=("libcfd::git+https://github.com/apersomany/libcfd.git#tag=${pkgver}")
 sha256sums=('SKIP')
@@ -19,8 +19,20 @@ sha256sums=('SKIP')
 _examples=(quick_tunnel h2_tunnel named_tunnel origin_ws_tcp axum_tunnel)
 
 build() {
+  rustc --version
+  cargo --version
+  if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then
+    error "rust >= 1.128 is not supported"
+  fi
   cd "$srcdir/libcfd"
-  export CARGO_HOME="$srcdir/cargo-home"
+  # CI 内共享 Rust 编译缓存；本地仍用包内目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_HOME=/tmp/aurci-cargo-home
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   # dylib 需要保留符号表与 .rustc 元数据
   export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 
@@ -48,7 +60,7 @@ build() {
   printf '\n[lib]\ncrate-type = ["dylib"]\n' >> "$manifest"
   CARGO_TARGET_DIR="$srcdir/target" \
     cargo build --release -j1 -p libcfd --features axum-origin
-  cp -f "$srcdir/target/release/liblibcfd.so" "$srcdir/libcfd-rsn.so"
+  cp -f "${CARGO_TARGET_DIR:-$srcdir/target}/release/liblibcfd.so" "$srcdir/libcfd-rsn.so"
   patchelf --set-soname libcfd-rsn.so "$srcdir/libcfd-rsn.so"
 
   # 3) examples：恢复默认 rlib，才能被 examples 链接（cdylib 不产生 rlib，cargo#6659）
@@ -69,7 +81,7 @@ package() {
 
   local ex
   for ex in "${_examples[@]}"; do
-    install -Dm0755 "$srcdir/target/release/examples/$ex" \
+    install -Dm0755 "${CARGO_TARGET_DIR:-$srcdir/target}/release/examples/$ex" \
       "$pkgdir/usr/bin/libcfd-${ex//_/-}"
     strip --strip-unneeded "$pkgdir/usr/bin/libcfd-${ex//_/-}"
   done

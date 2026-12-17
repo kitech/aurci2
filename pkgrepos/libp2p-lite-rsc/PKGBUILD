@@ -11,12 +11,17 @@ arch=('x86_64')
 url='https://github.com/libp2p/rust-libp2p'
 license=('MIT')
 depends=('glibc' 'gcc-libs')
-makedepends=('rust' 'cargo' 'patchelf')
+makedepends=('rust>=1.88' 'cargo' 'patchelf')
 options=('!strip')
 source=()
 sha256sums=()
 
 build() {
+  rustc --version
+  cargo --version
+  if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then
+    error "rust >= 1.128 is not supported"
+  fi
   cd "$startdir"
 
   # 从本包内置的 crate 复制单一源码，生成 lite 变体
@@ -43,21 +48,27 @@ build() {
   sed -i "s/^version = .*/version = \"$pkgver\"/" crate-lite/Cargo.toml
   sed -i "s/^Version: .*/Version: $pkgver/" crate-lite/libp2p-lite-rsc.pc
 
-  export CARGO_HOME="$srcdir/cargo-home"
-  export CARGO_TARGET_DIR="$srcdir/target"
+  # CI 内共享 Rust 编译缓存；本地仍用包内目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_HOME=/tmp/aurci-cargo-home
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   # dylib 需要保留符号表与 .rustc 元数据，strip=symbols 会破坏它
   export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 
   # 1) cdylib：C ABI（SONAME 用安装名，见下方 patchelf）
   sed -i 's/^crate-type = .*/crate-type = ["cdylib"]/' crate-lite/Cargo.toml
   cargo build --release -j1 --manifest-path crate-lite/Cargo.toml
-  cp -f "$srcdir/target/release/libp2p_lite_rsc.so" "$srcdir/libp2p-lite-rsc.so"
+  cp -f "${CARGO_TARGET_DIR:-$srcdir/target}/release/libp2p_lite_rsc.so" "$srcdir/libp2p-lite-rsc.so"
   patchelf --set-soname libp2p-lite-rsc.so "$srcdir/libp2p-lite-rsc.so"
 
   # 2) dylib：Rust ABI
   sed -i 's/^crate-type = .*/crate-type = ["dylib"]/' crate-lite/Cargo.toml
   cargo build --release -j1 --manifest-path crate-lite/Cargo.toml
-  cp -f "$srcdir/target/release/libp2p_lite_rsc.so" "$srcdir/libp2p-lite-rsn.so"
+  cp -f "${CARGO_TARGET_DIR:-$srcdir/target}/release/libp2p_lite_rsc.so" "$srcdir/libp2p-lite-rsn.so"
   patchelf --set-soname libp2p-lite-rsn.so "$srcdir/libp2p-lite-rsn.so"
 }
 

@@ -409,7 +409,11 @@ async fn stream_service(mut control: stream::Control, mut rx: mpsc::UnboundedRec
                 let _ = reply.send(control.accept(sp).map_err(|e| e.to_string()));
             }
             ServiceCmd::Open { peer, protocol, reply } => {
-                match control.open_stream(peer, StreamProtocol::new(&protocol)).await {
+                let sp = match StreamProtocol::try_from_owned(protocol.clone()) {
+                    Ok(v) => v,
+                    Err(e) => { let _ = reply.send(Err(e.to_string())); return; }
+                };
+                match control.open_stream(peer, sp).await {
                     Ok(s) => {
                         let (op_tx, op_rx) = mpsc::channel::<StreamOp>(8);
                         tokio::spawn(stream_task(s, op_rx));

@@ -10,7 +10,7 @@ arch=('x86_64')
 url='https://github.com/apache/opendal'
 license=('Apache-2.0')
 depends=('glibc' 'gcc-libs')
-makedepends=('rust' 'cargo' 'git' 'gcc' 'patchelf')
+makedepends=('rust>=1.88' 'cargo' 'git' 'gcc' 'patchelf')
 options=('!strip')
 source=("opendal::git+https://github.com/apache/opendal.git#tag=v${pkgver}")
 sha256sums=('SKIP')
@@ -21,9 +21,20 @@ sha256sums=('SKIP')
 _features='opendal/services-memory,opendal/services-fs,opendal/services-github,opendal/services-sftp,opendal/services-webdav,opendal/services-http'
 
 build() {
+  rustc --version
+  cargo --version
+  if [ "$(vercmp "$(rustc --version | awk '{print $2}')" 1.128)" -ge 0 ]; then
+    error "rust >= 1.128 is not supported"
+  fi
   cd opendal/bindings/c
-  export CARGO_HOME="$srcdir/cargo-home"
-  export CARGO_TARGET_DIR="$srcdir/target"
+  # CI 内共享 Rust 编译缓存；本地仍用包内目录
+  if [ -n "$CI" ] || [ -d /tmp/aurci2 ] || [ "$(id -un)" = builder ]; then
+    export CARGO_HOME=/tmp/aurci-cargo-home
+    export CARGO_TARGET_DIR=/tmp/aurci-cargo-target
+  else
+    export CARGO_HOME="$srcdir/cargo-home"
+    export CARGO_TARGET_DIR="$srcdir/target"
+  fi
   # dylib 需要保留符号表与 .rustc 元数据
   export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 
@@ -32,13 +43,13 @@ build() {
   # 1) cdylib：C ABI
   sed -i 's/^crate-type = .*/crate-type = ["cdylib"]/' Cargo.toml
   cargo build --release -j1 --features="$_features"
-  cp -f "$srcdir/target/release/libopendal_c.so" "$srcdir/libopendal_c.so"
+  cp -f "${CARGO_TARGET_DIR:-$srcdir/target}/release/libopendal_c.so" "$srcdir/libopendal_c.so"
   patchelf --set-soname libopendal_c.so "$srcdir/libopendal_c.so"
 
   # 2) dylib：Rust ABI
   sed -i 's/^crate-type = .*/crate-type = ["dylib"]/' Cargo.toml
   cargo build --release -j1 --features="$_features"
-  cp -f "$srcdir/target/release/libopendal_c.so" "$srcdir/libopendal_c-rsn.so"
+  cp -f "${CARGO_TARGET_DIR:-$srcdir/target}/release/libopendal_c.so" "$srcdir/libopendal_c-rsn.so"
   patchelf --set-soname libopendal_c-rsn.so "$srcdir/libopendal_c-rsn.so"
 }
 
