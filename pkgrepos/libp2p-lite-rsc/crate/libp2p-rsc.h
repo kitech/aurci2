@@ -112,7 +112,7 @@ l2p_result l2p_key_peer_id(const char *key_hex);
 
 /* ---- swarm lifecycle ------------------------------------------------------
  * config_json: all fields optional ({"listen":[...], "enable_mdns":false,
- * "enable_kad":true, "kad_mode":"client" (client|server|auto), "enable_identify":true,
+ * "enable_kad":true, "kad_mode":"client" (client|server), "enable_identify":true,
  * "enable_ping":true, "enable_gossipsub":true,
  * "enable_request_response":false, "request_response_protocol":"/app/req/1",
  * "enable_relay_client":false, "enable_relay_server":false,
@@ -252,7 +252,7 @@ l2p_result l2p_kad_get_providers_async(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_remove_address(l2p_swarm *s, const char *peer_id, const char *addr);
 l2p_result l2p_kad_start_providing(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_stop_providing(l2p_swarm *s, const char *key_hex);
-l2p_result l2p_kad_set_mode(l2p_swarm *s, const char *mode); /* "server"/"client"/"auto" */
+l2p_result l2p_kad_set_mode(l2p_swarm *s, const char *mode); /* "server"/"client" */
 
 /* ---- relay ------------------------------------------------------------------
  * l2p_relay_reserve dials the relay and completes when the reservation is

@@ -85,6 +85,7 @@ jobs:
           bin32-filezilla-bin
           tccx-git
           tccx-snap
+          goose-lang
           lib32-libmng
           lib32-unixodbc
           gtkspell

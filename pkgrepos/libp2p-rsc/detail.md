@@ -311,7 +311,7 @@ l2p_result l2p_kad_get_providers_async(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_remove_address(l2p_swarm *s, const char *peer_id, const char *addr);
 l2p_result l2p_kad_start_providing(l2p_swarm *s, const char *key_hex);
 l2p_result l2p_kad_stop_providing(l2p_swarm *s, const char *key_hex);
-l2p_result l2p_kad_set_mode(l2p_swarm *s, const char *mode); /* "server"/"client"/"auto" */
+l2p_result l2p_kad_set_mode(l2p_swarm *s, const char *mode); /* "server"/"client" */
 ```
 
 relay（2）：

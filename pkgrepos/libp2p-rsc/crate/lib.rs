@@ -315,7 +315,7 @@ enum QueryKind {
 
 enum ServiceCmd {
     Accept { protocol: String, reply: oneshot::Sender<Result<stream::IncomingStreams, String>> },
-    Open { peer: PeerId, protocol: String, reply: oneshot::Sender<Result<stream::Stream, String>> },
+    Open { peer: PeerId, protocol: String, reply: oneshot::Sender<Result<mpsc::Sender<StreamOp>, String>> },
 }
 
 enum StreamOp {
@@ -403,14 +403,23 @@ async fn stream_service(mut control: stream::Control, mut rx: mpsc::UnboundedRec
                 let _ = reply.send(control.accept(StreamProtocol::new(&protocol)).map_err(|e| e.to_string()));
             }
             ServiceCmd::Open { peer, protocol, reply } => {
-                let res = control.open_stream(peer, StreamProtocol::new(&protocol)).await;
-                let _ = reply.send(res.map_err(|e| e.to_string()));
+                match control.open_stream(peer, StreamProtocol::new(&protocol)).await {
+                    Ok(s) => {
+                        let (op_tx, op_rx) = mpsc::channel::<StreamOp>(8);
+                        tokio::spawn(stream_task(s, op_rx));
+                        let _ = reply.send(Ok(op_tx));
+                    }
+                    Err(e) => { let _ = reply.send(Err(e.to_string())); }
+                }
             }
         }
     }
 }
 
-async fn stream_task(mut s: stream::Stream, mut rx: mpsc::Receiver<StreamOp>) {
+async fn stream_task<S>(mut s: S, mut rx: mpsc::Receiver<StreamOp>)
+where
+    S: futures::io::AsyncRead + futures::io::AsyncWrite + Unpin,
+{
     use futures::io::{AsyncReadExt, AsyncWriteExt};
     while let Some(op) = rx.recv().await {
         match op {
@@ -584,7 +593,7 @@ struct Behaviour {
     dcutr: Toggle<dcutr::Behaviour>,
     autonat: Toggle<autonat::v1::Behaviour>,
     upnp: Toggle<upnp::tokio::Behaviour>,
-    limits: libp2p::connection_limits::ConnectionLimits,
+    limits: libp2p::connection_limits::Behaviour,
     mem_limits: Toggle<libp2p::memory_connection_limits::Behaviour>,
     stream: stream::Behaviour,
     gate: GateBehaviour,
@@ -719,21 +728,24 @@ async fn build_swarm(
         ),
         gossipsub: Toggle::from(gossipsub),
         kad: Toggle::from(opt_bool(cfg.enable_kad, true).then(|| {
-            let mut k = kad::Behaviour::<kad::store::MemoryStore>::new(
+            let mut k = kad::Behaviour::<kad::store::MemoryStore>::with_config(
                 local_peer_id,
                 kad::store::MemoryStore::new(local_peer_id),
+                {
+                    let mut kad_cfg = kad::Config::default();
+                    if let Some(secs) = cfg.kad_query_timeout_secs {
+                        kad_cfg.set_query_timeout(Duration::from_secs(secs));
+                    }
+                    if let Some(p) = cfg.kad_parallelism.and_then(std::num::NonZeroUsize::new) {
+                        kad_cfg.set_parallelism(p);
+                    }
+                    kad_cfg
+                },
             );
             k.set_mode(match cfg.kad_mode.as_deref() {
                 Some("server") => Some(kad::Mode::Server),
-                Some("auto") => Some(kad::Mode::Auto),
                 _ => Some(kad::Mode::Client),
             });
-            if let Some(secs) = cfg.kad_query_timeout_secs {
-                k.set_query_timeout(Duration::from_secs(secs));
-            }
-            if let Some(p) = cfg.kad_parallelism.and_then(std::num::NonZeroUsize::new) {
-                k.set_parallelism(p);
-            }
             k
         })),
         request_response: Toggle::from(request_response),
@@ -767,7 +779,7 @@ async fn build_swarm(
             autonat::v1::Behaviour::new(local_peer_id, ac)
         })),
         upnp: Toggle::from(opt_bool(cfg.enable_upnp, true).then(upnp::tokio::Behaviour::default)),
-        limits: {
+        limits: libp2p::connection_limits::Behaviour::new({
             let mut l = libp2p::connection_limits::ConnectionLimits::default();
             if let Some(v) = cfg.max_established_connections { l = l.with_max_established(Some(v)); }
             if let Some(v) = cfg.max_pending_incoming_per_source { l = l.with_max_pending_incoming_per_source(Some(v)); }
@@ -776,7 +788,7 @@ async fn build_swarm(
             if let Some(v) = cfg.max_established_incoming { l = l.with_max_established_incoming(Some(v)); }
             if let Some(v) = cfg.max_established_outgoing { l = l.with_max_established_outgoing(Some(v)); }
             l
-        },
+        }),
         mem_limits: Toggle::from(cfg.max_memory_bytes.map(libp2p::memory_connection_limits::Behaviour::with_max_bytes)),
         stream: stream::Behaviour::new(),
         gate: GateBehaviour { gate: Arc::new(Mutex::new(None)) },
@@ -1391,7 +1403,7 @@ fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, st: &mut TaskState
             }
         }
         Command::KadSetMode { mode, pending } => {
-            let m = match mode.as_str() { "server" => kad::Mode::Server, "client" => kad::Mode::Client, "auto" => kad::Mode::Auto, _ => { reply_now(st, ev_tx, pending, Err(format!("l2p_kad_set_mode('{}'): invalid mode", mode))); return; } };
+            let m = match mode.as_str() { "server" => kad::Mode::Server, "client" => kad::Mode::Client, _ => { reply_now(st, ev_tx, pending, Err(format!("l2p_kad_set_mode('{}'): invalid mode", mode))); return; } };
             match swarm.behaviour_mut().kad.as_mut() {
                 Some(k) => {
                     k.set_mode(Some(m));
@@ -1598,7 +1610,7 @@ fn on_behaviour_event(
             }
             st.push_event(ev_tx, json!({"type":"identify_error","peer_id": peer_id.to_string(),"error": error.to_string()}));
         }
-        BehaviourEvent::Gossipsub(gossipsub::Event::Message { propagation_source, message, .. }) => {
+        BehaviourEvent::Gossipsub(gossipsub::Event::Message { propagation_source, message_id, message, .. }) => {
             let verdict = {
                 let guard = st.validator.lock().expect("l2p: validator lock");
                 match guard.as_ref() {
@@ -1622,13 +1634,13 @@ fn on_behaviour_event(
                         0 => gossipsub::MessageAcceptance::Reject,
                         _ => gossipsub::MessageAcceptance::Ignore,
                     };
-                    let _ = g.report_message_validation_result(&message.id, &propagation_source, acc);
+                    let _ = g.report_message_validation_result(&message_id, &propagation_source, acc);
                 }
             }
             st.push_event(ev_tx, json!({
                 "type":"gossipsub_message",
                 "topic": message.topic.to_string(),
-                "message_id": hex::encode(&message.id.0),
+                "message_id": hex::encode(&message_id.0),
                 "source": message.source.map(|p| p.to_string()).unwrap_or_default(),
                 "propagation_source": propagation_source.to_string(),
                 "sequence_number": message.sequence_number,
@@ -3277,15 +3289,13 @@ pub extern "C" fn l2p_stream_open(
                 Err(_) => return fail(LP2P_ETIMEOUT, format!("l2p_stream_open: timeout ({} ms)", timeout_ms)),
             }
         };
-        let st = match res {
+        let op_tx = match res {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return fail(LP2P_ERR, format!("l2p_stream_open: {}", e)),
             Err(_) => return fail(LP2P_ERR, "l2p_stream_open: stream service terminated".to_string()),
         };
         let stream_id = swarm.broker.next_stream.fetch_add(1, Ordering::Relaxed) as i64;
-        let (op_tx, op_rx) = mpsc::channel::<StreamOp>(8);
         swarm.broker.streams.lock().expect("l2p: broker lock").insert(stream_id, op_tx);
-        swarm.rt.spawn(stream_task(st, op_rx));
         ok_str(&stream_id.to_string())
     })
 }
