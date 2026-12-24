@@ -1,0 +1,75 @@
+# Maintainer: gzleo
+
+pkgname=litebrowser-git
+pkgver=r0.00000000
+pkgrel=1
+pkgdesc='Simple web browser based on the litehtml engine (GTK)'
+arch=('x86_64')
+url='https://github.com/litehtml/litebrowser-linux'
+license=('BSD-3-Clause')
+depends=(
+  'cairo'
+  'curl'
+  'fontconfig'
+  'gcc-libs'
+  'gdk-pixbuf2'
+  'glib2'
+  'glibc'
+  'gtk4'
+  'gtkmm-4.0'
+  'libadwaita'
+  'pango'
+)
+makedepends=(
+  'cmake'
+  'git'
+  'ninja'
+  'pkgconf'
+)
+provides=('litebrowser')
+conflicts=('litebrowser')
+source=(
+  "litebrowser-linux::git+https://github.com/litehtml/litebrowser-linux.git#branch=master"
+  "litehtml::git+https://github.com/litehtml/litehtml.git#branch=master"
+)
+sha256sums=('SKIP' 'SKIP')
+
+pkgver() {
+  cd litebrowser-linux
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=8 HEAD)"
+}
+
+prepare() {
+  cd litebrowser-linux
+  git submodule init
+  git config submodule.litehtml.url "$srcdir/litehtml"
+  git -c protocol.file.allow=always submodule update --init --recursive
+}
+
+build() {
+  cmake -S litebrowser-linux -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DLITEHTML_BUILD_TESTING=OFF \
+    -DLITEHTML_ENABLE_LINT=OFF \
+    -DLITEHTML_BUILD_RENDER2PNG=OFF
+  cmake --build build --target litebrowser
+}
+
+package() {
+  install -Dm755 build/litebrowser "$pkgdir/usr/bin/litebrowser"
+  install -Dm644 litebrowser-linux/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  install -d "$pkgdir/usr/share/applications"
+  cat > "$pkgdir/usr/share/applications/litebrowser.desktop" <<'EOF'
+[Desktop Entry]
+Name=LiteBrowser
+Comment=Simple web browser based on the litehtml engine
+Exec=litebrowser %u
+Icon=web-browser
+Terminal=false
+Type=Application
+Categories=Network;WebBrowser;
+MimeType=text/html;text/plain;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+EOF
+}

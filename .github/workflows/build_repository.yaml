@@ -113,6 +113,7 @@ jobs:
           wxwidgets-gtk2
           geany-gtk2
           sakura-next-git
+          mconnect-git
           vox-bin
           cookiecloud-api
           signmate
@@ -148,6 +149,7 @@ jobs:
           nectarlink-bin
           psi-plus-nobr
           opendal-rsc
+          litebrowser-git
 
     - name: List generated Files
       run: ls -1 > ${{ github.workspace }}/files.txt

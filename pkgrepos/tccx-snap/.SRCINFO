@@ -1,7 +1,7 @@
 pkgbase = tccx-snap
 	pkgdesc = Tiny C Compiler, cross compile support
 	pkgver = 0.9.28rc
-	pkgrel = 1
+	pkgrel = 2
 	url = https://bellard.org/tcc/
 	arch = x86_64
 	arch = i686

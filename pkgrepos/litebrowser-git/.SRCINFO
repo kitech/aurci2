@@ -1,0 +1,30 @@
+pkgbase = litebrowser-git
+	pkgdesc = Simple web browser based on the litehtml engine (GTK)
+	pkgver = r0.00000000
+	pkgrel = 1
+	url = https://github.com/litehtml/litebrowser-linux
+	arch = x86_64
+	license = BSD-3-Clause
+	makedepends = cmake
+	makedepends = git
+	makedepends = ninja
+	makedepends = pkgconf
+	depends = cairo
+	depends = curl
+	depends = fontconfig
+	depends = gcc-libs
+	depends = gdk-pixbuf2
+	depends = glib2
+	depends = glibc
+	depends = gtk4
+	depends = gtkmm-4.0
+	depends = libadwaita
+	depends = pango
+	provides = litebrowser
+	conflicts = litebrowser
+	source = litebrowser-linux::git+https://github.com/litehtml/litebrowser-linux.git#branch=master
+	source = litehtml::git+https://github.com/litehtml/litehtml.git#branch=master
+	sha256sums = SKIP
+	sha256sums = SKIP
+
+pkgname = litebrowser-git

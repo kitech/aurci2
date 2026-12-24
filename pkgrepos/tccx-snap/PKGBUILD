@@ -4,7 +4,7 @@
 
 pkgname=tccx-snap
 pkgver=0.9.28rc
-pkgrel=1
+pkgrel=2
 pkgdesc='Tiny C Compiler, cross compile support'
 arch=('x86_64' 'i686')
 url='https://bellard.org/tcc/'
@@ -25,13 +25,13 @@ build() {
 
     # 32bit
     mkdir -p buildx32
-    ./configure --prefix=/usr --cpu=i386 --extra-ldflags="-m32" --extra-cflags="-m32 -O1" --crtprefix=/usr/lib32/ --libdir=/usr/lib32
+    ./configure --prefix=/usr --cpu=i386 --extra-ldflags="-m32" --extra-cflags="-m32 -O1" --crtprefix=/usr/lib32/ --libdir=/usr/lib32 --config-pie=yes --config-dwarf=5 --config-new_dtags=yes
     make
     make DESTDIR="buildx32" install
     make distclean
 
     # 64bit
-    ./configure --prefix=/usr --extra-cflags=-O1 --enable-cross --config-bcheck=yes --config-backtrace=yes
+    ./configure --prefix=/usr --extra-cflags=-O1 --enable-cross --config-bcheck=yes --config-backtrace=yes  --config-pie=yes --config-dwarf=5 --config-new_dtags=yes
     make
 }
 
